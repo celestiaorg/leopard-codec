@@ -1225,6 +1225,42 @@ mod tests {
         check::<Gf16>();
     }
 
+    /// Hashes of the encoded shards for fixed inputs, to notice a change
+    /// of the encoding without the need of Go.
+    #[test]
+    fn golden_vectors() {
+        // (data shards, parity shards, shard size, forced 16-bit field, hash)
+        let vectors = [
+            (1, 1, 64, false, 0x4ac2cdded9b393a5),
+            (4, 4, 64, false, 0x0c9ba6f083158249),
+            (3, 5, 128, false, 0x1b1337c8838327a5),
+            (100, 28, 192, false, 0xe76307ba06cc64da),
+            (128, 128, 64, false, 0xfa5c83dc29b9be69),
+            (32, 96, 64, false, 0x169f2133122a821c),
+            (255, 1, 64, false, 0x718fc659e5191e35),
+            (256, 1, 64, false, 0x9af1622558e858ed),
+            (129, 128, 64, false, 0xe686c365bf965011),
+            (1000, 999, 128, false, 0x2a7242c639487dea),
+            (4096, 12288, 64, false, 0x709abff78861542b),
+            (32768, 32768, 64, false, 0x6bdc63e4ba38114d),
+            (1, 1, 64, true, 0x4ac2cdded9b393a5),
+            (4, 4, 64, true, 0xf1893083a0bbfd35),
+            (4, 12, 256, true, 0xe71aeafd5e15313e),
+            (16, 48, 512, true, 0xd12f36799575e651),
+            (200, 56, 64, true, 0xdc1c82ce9f0a3889),
+        ];
+
+        for (data_shards, parity_shards, shard_size, gf16, expected) in vectors {
+            let mut shards = golden_shards(data_shards + parity_shards, shard_size);
+            encode_as(&mut shards, data_shards, gf16).unwrap();
+            assert_eq!(
+                fnv1a(&shards),
+                expected,
+                "{data_shards} {parity_shards} {shard_size} {gf16}"
+            );
+        }
+    }
+
     #[test]
     fn error_variants() {
         use LeopardError::*;
@@ -1484,6 +1520,32 @@ mod tests {
                 .map(|i| i * total_shards / parity_shards)
                 .collect(),
         ]
+    }
+
+    /// Shards filled by xorshift, to not depend on the algorithm of the rand crate.
+    fn golden_shards(shards: usize, shard_size: usize) -> Vec<Vec<u8>> {
+        let mut state = (shards as u64) << 32 | shard_size as u64;
+        (0..shards)
+            .map(|_| {
+                (0..shard_size)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        (state >> 32) as u8
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn fnv1a(shards: &[Vec<u8>]) -> u64 {
+        shards
+            .iter()
+            .flatten()
+            .fold(0xcbf29ce484222325, |hash, &byte| {
+                (hash ^ byte as u64).wrapping_mul(0x100000001b3)
+            })
     }
 
     fn random_shards(rng: &mut impl Rng, shards: usize, shard_size: usize) -> Vec<Vec<u8>> {
