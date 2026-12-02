@@ -903,6 +903,21 @@ mod tests {
         check_encode_is_linear(input.into(), true);
     }
 
+    #[proptest(cases = 8)]
+    fn go_reedsolomon_encode_compatibility_large(input: LargeTestCase) {
+        check_go_reedsolomon_encode_compatibility(input.into(), true);
+    }
+
+    #[proptest(cases = 8)]
+    fn encode_reconstruct_large(input: LargeTestCase) {
+        check_encode_reconstruct(input.into(), true);
+    }
+
+    #[proptest(cases = 8)]
+    fn encode_is_linear_large(input: LargeTestCase) {
+        check_encode_is_linear(input.into(), true);
+    }
+
     fn check_go_reedsolomon_encode_compatibility(input: TestCase, gf16: bool) {
         let TestCase {
             data_shards,
@@ -1367,6 +1382,44 @@ mod tests {
         #[strategy(collection::vec(0usize..300, 0..150))] missing: Vec<usize>,
         seed: u64,
     ) {
+        check_never_panics(
+            total_shards,
+            data_shards,
+            shard_size,
+            odd_shard,
+            missing,
+            seed,
+        );
+    }
+
+    #[proptest(cases = 16)]
+    fn arbitrary_input_never_panics_large(
+        #[strategy(0usize..=66000)] total_shards: usize,
+        #[strategy(0usize..=66000)] data_shards: usize,
+        #[strategy(sample::select(vec![0usize, 1, 63, 64, 128]))] shard_size: usize,
+        #[strategy(option::of((0usize..66000, sample::select(vec![0usize, 1, 64, 128]))))]
+        odd_shard: Option<(usize, usize)>,
+        #[strategy(collection::vec(0usize..66000, 0..33000))] missing: Vec<usize>,
+        seed: u64,
+    ) {
+        check_never_panics(
+            total_shards,
+            data_shards,
+            shard_size,
+            odd_shard,
+            missing,
+            seed,
+        );
+    }
+
+    fn check_never_panics(
+        total_shards: usize,
+        data_shards: usize,
+        shard_size: usize,
+        odd_shard: Option<(usize, usize)>,
+        missing: Vec<usize>,
+        seed: u64,
+    ) {
         let mut rng = StdRng::seed_from_u64(seed);
         let mut shards = random_shards(&mut rng, total_shards, shard_size);
         if let Some((idx, size)) = odd_shard.filter(|_| total_shards > 0) {
@@ -1403,6 +1456,44 @@ mod tests {
                     encode_inner::<Gf8>(&mut shards_ref, data_shards, 64);
                 });
 
+                assert_eq!(result.is_err(), overflow, "{data_shards} {parity_shards}");
+            }
+        }
+    }
+
+    /// The 16-bit counterpart of `overflow_detection`, on the boundaries only.
+    #[test]
+    fn overflow_detection_gf16() {
+        for bits in 2..BITS * 2 {
+            let m = 1 << bits;
+
+            for (data_shards, parity_shards, overflow) in [
+                (gf16::ORDER - m, m, false),
+                (gf16::ORDER - m + 1, m - 1, true),
+            ] {
+                let total_shards = data_shards + parity_shards;
+                assert_eq!(
+                    is_encode_buf_overflow(data_shards, parity_shards, gf16::ORDER),
+                    overflow,
+                    "{data_shards} {parity_shards}"
+                );
+
+                let res = encode(&mut vec![vec![0u8; 64]; total_shards], data_shards);
+                assert_eq!(
+                    matches!(res, Err(LeopardError::UnsupportedShardsAmounts(..))),
+                    overflow,
+                    "{data_shards} {parity_shards} {res:?}"
+                );
+                assert_eq!(res.is_ok(), !overflow, "{data_shards} {parity_shards}");
+
+                let result = catch_unwind(|| {
+                    let mut shards = vec![vec![0u8; 64]; total_shards];
+                    let mut shards_ref: Vec<_> = shards
+                        .iter_mut()
+                        .map(|shard| shard.as_mut_slice())
+                        .collect();
+                    encode_inner::<Gf16>(&mut shards_ref, data_shards, 64);
+                });
                 assert_eq!(result.is_err(), overflow, "{data_shards} {parity_shards}");
             }
         }
@@ -1450,11 +1541,39 @@ mod tests {
         }
     }
 
+    /// Any amounts of shards for the 16-bit field. Slow, to be used with few cases.
+    #[derive(Arbitrary, Debug)]
+    #[filter(!is_encode_buf_overflow(#data_shards, #parity_shards, gf16::ORDER))]
+    struct LargeTestCase {
+        #[strategy(1..gf16::ORDER)]
+        data_shards: usize,
+
+        #[strategy(1..=gf16::ORDER - #data_shards)]
+        parity_shards: usize,
+
+        #[strategy(1usize..=2)]
+        #[map(|x| x * 64)]
+        shard_size: usize,
+
+        seed: u64,
+    }
+
+    impl From<LargeTestCase> for TestCase {
+        fn from(case: LargeTestCase) -> Self {
+            TestCase {
+                data_shards: case.data_shards,
+                parity_shards: case.parity_shards,
+                shard_size: case.shard_size,
+                seed: case.seed,
+            }
+        }
+    }
+
     /// Amounts of shards which need the 16-bit field.
     const GF16: TestCaseArgs = TestCaseArgs {
         min_total_shards: ORDER + 1,
         max_total_shards: 4096,
-        max_shard_size: 8,
+        max_shard_size: 16,
     };
 
     /// Amounts of shards which default to the 8-bit field, including the ones it can't handle.
