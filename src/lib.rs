@@ -322,13 +322,13 @@ fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, 
     // TODO: No inversion...
 
     // Evaluate error locator polynomial8
-    fwht::<F>(&mut err_locs, F::ORDER, m + data_shards);
+    fwht::<F>(&mut err_locs, m + data_shards);
 
     for (err, &log_walsh) in err_locs.iter_mut().zip(F::log_walsh()) {
         *err = F::mul_mod(*err, log_walsh);
     }
 
-    fwht::<F>(&mut err_locs, F::ORDER, F::ORDER);
+    fwht::<F>(&mut err_locs, F::ORDER);
 
     let mut work_mem = vec![0u8; shard_size * n];
     let mut work: Vec<_> = work_mem.chunks_exact_mut(shard_size).collect();
@@ -545,15 +545,16 @@ impl Field for Gf8 {
     }
 }
 
-// Decimation in time (DIT) Fast Walsh-Hadamard Transform
+// Decimation in time (DIT) Fast Walsh-Hadamard Transform of `F::ORDER` elements
 // Unrolls pairs of layers to perform cross-layer operations in registers
 // mtrunc: Number of elements that are non-zero at the front of data
-fn fwht<F: Field>(data: &mut [F::Elem], m: usize, mtrunc: usize) {
+fn fwht<F: Field>(data: &mut [F::Elem], mtrunc: usize) {
     // Decimation in time: Unroll 2 layers at a time
+    // The order of both fields is a power of 4, so there is never a single layer left
     let mut dist: usize = 1;
     let mut dist4: usize = 4;
 
-    while dist4 <= m {
+    while dist4 <= F::ORDER {
         for offset in (0..mtrunc).step_by(dist4) {
             for offset in offset..offset + dist {
                 // TODO: maybe in rust not faster
@@ -580,27 +581,9 @@ fn fwht<F: Field>(data: &mut [F::Elem], m: usize, mtrunc: usize) {
         dist = dist4;
         dist4 <<= 2;
     }
-
-    // If there is one layer left:
-    if dist < m {
-        for i in 0..dist {
-            let (first, second) = data.split_at_mut(i + 1);
-            fwht2::<F>(&mut first[i], &mut second[dist]);
-        }
-    }
 }
 
 // {a, b} = {a + b, a - b} (Mod Q)
-#[inline]
-fn fwht2<F: Field>(a: &mut F::Elem, b: &mut F::Elem) {
-    let sum = F::add_mod(*a, *b);
-    let dif = F::sub_mod(*a, *b);
-
-    *a = sum;
-    *b = dif;
-}
-
-// fwht2 not in place
 #[inline]
 fn fwht2alt<F: Field>(a: F::Elem, b: F::Elem) -> (F::Elem, F::Elem) {
     (F::add_mod(a, b), F::sub_mod(a, b))
@@ -663,16 +646,12 @@ fn ifft_dit_encoder<F: Field>(
         // assume that dist = m / 2
         debug_assert_eq!(dist * 2, m);
 
+        // never the MODULUS, as the skew table is offset by at least `m - 1`
         let log_m = skew_lut[dist];
 
-        if log_m == F::MODULUS {
-            let (input, output) = work.split_at_mut(dist);
-            slices_xor(&mut output[..dist], input.iter_mut().map(|elem| &**elem));
-        } else {
-            let (x, y) = work.split_at_mut(dist);
-            for i in 0..dist {
-                ifft_dit2::<F>(x[i], y[i], log_m);
-            }
+        let (x, y) = work.split_at_mut(dist);
+        for i in 0..dist {
+            ifft_dit2::<F>(x[i], y[i], log_m);
         }
     }
     // orig:
@@ -722,17 +701,11 @@ fn ifft_dit_decoder<F: Field>(
         // Assuming that dist = m / 2
         debug_assert_eq!(2 * dist, m);
 
-        let log_m = skew_lut[dist - 1];
+        // dist is a power of two, so the skew is the MODULUS
+        debug_assert!(skew_lut[dist - 1] == F::MODULUS);
 
-        if log_m == F::MODULUS {
-            let (input, output) = work.split_at_mut(dist);
-            slices_xor(&mut output[..dist], input.iter_mut().map(|elem| &**elem));
-        } else {
-            let (x, y) = work.split_at_mut(dist);
-            for i in 0..dist {
-                ifft_dit2::<F>(x[i], y[i], log_m)
-            }
-        }
+        let (input, output) = work.split_at_mut(dist);
+        slices_xor(&mut output[..dist], input.iter_mut().map(|elem| &**elem));
     }
 }
 
@@ -743,10 +716,6 @@ fn ifft_dit4<F: Field>(
     log_m23: F::Elem,
     log_m02: F::Elem,
 ) {
-    if work[0].is_empty() {
-        return;
-    }
-
     // TODO: support AVX2 if enabled
     // No simd version
 
@@ -761,11 +730,8 @@ fn ifft_dit4<F: Field>(
         ifft_dit2::<F>(dist0[0], dist1[0], log_m01);
     }
 
-    if log_m23 == F::MODULUS {
-        slice_xor(&*dist2[0], dist3[0]);
-    } else {
-        ifft_dit2::<F>(dist2[0], dist3[0], log_m23);
-    }
+    // never the MODULUS, as its index is not a power of two minus one
+    ifft_dit2::<F>(dist2[0], dist3[0], log_m23);
 
     // Second layer:
     if log_m02 == F::MODULUS {
@@ -829,10 +795,6 @@ fn fft_dit4<F: Field>(
     log_m23: F::Elem,
     log_m02: F::Elem,
 ) {
-    if work[0].is_empty() {
-        return;
-    }
-
     // TODO: support AVX2 if enabled
     // No simd version
 
@@ -857,19 +819,12 @@ fn fft_dit4<F: Field>(
         fft_dit2::<F>(dist0[0], dist1[0], log_m01);
     }
 
-    if log_m23 == F::MODULUS {
-        slice_xor(&*dist2[0], dist3[0]);
-    } else {
-        fft_dit2::<F>(dist2[0], dist3[0], log_m23);
-    }
+    // never the MODULUS, as its index is not a power of two minus one
+    fft_dit2::<F>(dist2[0], dist3[0], log_m23);
 }
 
 // 2-way butterfly forward
 fn fft_dit2<F: Field>(x: &mut [u8], y: &mut [u8], log_m: F::Elem) {
-    if x.is_empty() {
-        return;
-    }
-
     F::mul_add(x, y, log_m);
     slice_xor(&*x, y);
 }
@@ -881,6 +836,7 @@ fn slices_xor(output: &mut [&mut [u8]], input: impl Iterator<Item = impl Buf>) {
         .for_each(|(out, inp)| slice_xor(inp, out));
 }
 
+// the size of shards is always a multiple of 64
 fn slice_xor(mut input: impl Buf, mut output: &mut [u8]) {
     // TODO: this unroll is inherited from go code, however it might not be needed
     while output.remaining_mut() >= 32 && input.remaining() >= 32 {
@@ -894,12 +850,6 @@ fn slice_xor(mut input: impl Buf, mut output: &mut [u8]) {
         output.put_u64_le(v1);
         output.put_u64_le(v2);
         output.put_u64_le(v3);
-    }
-
-    let rest = output.remaining_mut().min(input.remaining());
-    for _ in 0..rest {
-        let xor = (&*output).get_u8() ^ input.get_u8();
-        output.put_u8(xor);
     }
 }
 
@@ -1187,6 +1137,22 @@ mod tests {
         reconstruct(&mut shards, 4).unwrap();
 
         assert!(shards[0] != encoded[0]);
+    }
+
+    /// The MODULUS as a skew means multiplying by zero and needs to be handled
+    /// separately, the fft only does it where this test says it can happen.
+    #[test]
+    fn fft_skew_is_modulus_only_before_powers_of_two() {
+        fn check<F: Field>() {
+            for (i, &skew) in F::fft_skew().iter().enumerate() {
+                assert!(
+                    (skew == F::MODULUS) == (i + 1).is_power_of_two(),
+                    "skew {i}"
+                );
+            }
+        }
+        check::<Gf8>();
+        check::<Gf16>();
     }
 
     #[test]

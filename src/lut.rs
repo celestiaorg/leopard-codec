@@ -27,21 +27,6 @@ pub fn mul(x: u8, y: u8) -> u8 {
     unsafe { *MUL.get_unchecked(y as usize).get_unchecked(x as usize) }
 }
 
-/// # Panics
-/// If x equals to [`MODULUS`]
-#[allow(unused)]
-#[inline]
-pub fn fft_skew(x: u8) -> u8 {
-    FFT_SKEW[x as usize]
-}
-
-#[allow(unused)]
-#[inline]
-pub fn log_walsh(x: u8) -> u8 {
-    // SAFETY: it has the size of ORDER, so u8 must be in bounds
-    unsafe { *LOG_WALSH.get_unchecked(x as usize) }
-}
-
 fn init_fft_skew_table() -> [u8; MODULUS as usize] {
     let mut temp: [u8; BITS - 1] = array::from_fn(|n| 1 << (n + 1));
 
@@ -83,7 +68,7 @@ fn init_log_walsh_table() -> [u8; ORDER] {
         *log_walsh = log;
     }
 
-    fwht::<Gf8>(&mut log_walsh, ORDER, ORDER);
+    fwht::<Gf8>(&mut log_walsh, ORDER);
 
     log_walsh
 }
