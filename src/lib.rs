@@ -1156,6 +1156,76 @@ mod tests {
     }
 
     #[test]
+    fn add_mod_and_sub_mod() {
+        // results are reduced only partially, so the MODULUS can be returned for zero
+        fn check<F: Field>(a_values: impl Iterator<Item = usize>)
+        where
+            F::Elem: TryFrom<usize> + Into<usize>,
+        {
+            let modulus: usize = F::MODULUS.into();
+            let elem = |x: usize| F::Elem::try_from(x).ok().unwrap();
+
+            for a in a_values {
+                for b in 0..F::ORDER {
+                    let sum: usize = F::add_mod(elem(a), elem(b)).into();
+                    let dif: usize = F::sub_mod(elem(a), elem(b)).into();
+                    assert_eq!(sum % modulus, (a + b) % modulus, "{a} + {b}");
+                    assert_eq!(dif % modulus, (a + modulus - b) % modulus, "{a} - {b}");
+                }
+            }
+        }
+
+        check::<Gf8>(0..ORDER);
+        check::<Gf16>([0, 1, 2, 255, 256, 32767, 32768, 65533, 65534, 65535].into_iter());
+    }
+
+    #[test]
+    fn fwht_matches_naive_implementation() {
+        fn check<F: Field>()
+        where
+            F::Elem: TryFrom<usize> + Into<usize>,
+        {
+            let mut rng = StdRng::seed_from_u64(0);
+            let modulus: usize = F::MODULUS.into();
+            let order = F::ORDER;
+            let truncations = [0, 1, 2, 3, 4, 5, 64, 127, 128, 129];
+            let truncations = truncations.into_iter().chain(order - 4..=order);
+
+            for mtrunc in truncations {
+                // only the first mtrunc elements are non-zero
+                let mut expected = vec![0; order];
+                for x in &mut expected[..mtrunc] {
+                    *x = rng.random_range(0..order);
+                }
+                let mut data: Vec<_> = expected
+                    .iter()
+                    .map(|&x| F::Elem::try_from(x).ok().unwrap())
+                    .collect();
+
+                let mut dist = 1;
+                while dist < order {
+                    for start in (0..order).step_by(2 * dist) {
+                        for i in start..start + dist {
+                            let (a, b) = (expected[i], expected[i + dist]);
+                            expected[i] = (a + b) % modulus;
+                            expected[i + dist] = (a + modulus - b % modulus) % modulus;
+                        }
+                    }
+                    dist *= 2;
+                }
+
+                fwht::<F>(&mut data, mtrunc);
+
+                let data: Vec<usize> = data.into_iter().map(|x| x.into() % modulus).collect();
+                assert!(data == expected, "fwht truncated to {mtrunc}");
+            }
+        }
+
+        check::<Gf8>();
+        check::<Gf16>();
+    }
+
+    #[test]
     fn error_variants() {
         use LeopardError::*;
 

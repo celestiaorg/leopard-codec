@@ -76,6 +76,43 @@ fn init_log_walsh_table() -> [u8; ORDER] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{CANTOR_BASIS, POLYNOMIAL};
+
+    // converts the element from the Cantor basis to the polynomial one
+    fn to_poly(x: u8) -> u8 {
+        (0..BITS)
+            .filter(|i| x >> i & 1 == 1)
+            .fold(0, |acc, i| acc ^ CANTOR_BASIS[i])
+    }
+
+    // carry-less multiplication modulo POLYNOMIAL
+    fn poly_mul(a: u8, b: u8) -> u8 {
+        let mut a = a as usize;
+        let mut product = 0;
+        for i in 0..BITS {
+            if b >> i & 1 == 1 {
+                product ^= a;
+            }
+            a <<= 1;
+            if a >= ORDER {
+                a ^= POLYNOMIAL;
+            }
+        }
+        product as u8
+    }
+
+    #[test]
+    fn mul_matches_polynomial_multiplication() {
+        for b in 1..=u8::MAX {
+            for a in 0..=u8::MAX {
+                assert_eq!(
+                    to_poly(mul(a, log(b))),
+                    poly_mul(to_poly(a), to_poly(b)),
+                    "{a} * {b}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn log_lookup_table() {
