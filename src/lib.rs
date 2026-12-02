@@ -209,6 +209,12 @@ fn is_encode_buf_overflow(data_shards: usize, parity_shards: usize, order: usize
 /// The first `data_shards` shards will be the treated as data shards
 /// and the rest as parity shards.
 ///
+/// The present shards are trusted. A corrupted shard is not detected
+/// and results in wrong data in the reconstructed shards.
+///
+/// If all the shards are present nothing is done, and the only thing checked
+/// about their length is that it is the same for all of them.
+///
 /// # Errors
 ///
 /// If the amounts of data and parity shards are invalid or unsupported,
@@ -1151,6 +1157,36 @@ mod tests {
             encode_gf16(&mut forced, data_shards).unwrap();
             assert_eq!(default != forced, differs, "{data_shards} {parity_shards}");
         }
+    }
+
+    #[test]
+    fn reconstruct_with_all_shards_present_is_noop() {
+        let mut rng = StdRng::seed_from_u64(0);
+        // same as in klauspost/reedsolomon, the size is not validated in this case
+        for shard_size in [64, 65] {
+            // not a valid encoding
+            let original = random_shards(&mut rng, 8, shard_size);
+
+            let mut shards = original.clone();
+            reconstruct(&mut shards, 4).unwrap();
+            assert!(shards == original);
+            reconstruct_gf16(&mut shards, 4).unwrap();
+            assert!(shards == original);
+        }
+    }
+
+    #[test]
+    fn reconstruct_does_not_detect_corruption() {
+        let mut rng = StdRng::seed_from_u64(0);
+        let mut encoded = random_shards(&mut rng, 8, 64);
+        encode(&mut encoded, 4).unwrap();
+
+        let mut shards = encoded.clone();
+        shards[5][0] ^= 1;
+        shards[0] = vec![];
+        reconstruct(&mut shards, 4).unwrap();
+
+        assert!(shards[0] != encoded[0]);
     }
 
     #[test]
