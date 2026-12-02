@@ -179,6 +179,9 @@ impl<F: Field> Leopard<F> {
         let shard_size = check_shards(&shards, true)?;
 
         let present_shards = shards.iter().filter(|shard| !shard.is_empty()).count();
+        if present_shards == 0 {
+            return Err(LeopardError::EmptyShards);
+        }
         if present_shards == shards.len() {
             // all shards present, nothing to do
             return Ok(());
@@ -274,11 +277,11 @@ fn encode_inner<F: Field>(shards: &mut [&mut [u8]], data_shards: usize, shard_si
 
 /// Validates shards amounts.
 fn check_params(total_shards: usize, data_shards: usize, order: usize) -> Result<()> {
-    if total_shards > gf16::ORDER {
-        return Err(LeopardError::MaxShardNumberExceeded(total_shards));
-    }
     if data_shards == 0 || data_shards >= total_shards {
         return Err(LeopardError::InvalidDataShards(data_shards, total_shards));
+    }
+    if total_shards > gf16::ORDER {
+        return Err(LeopardError::MaxShardNumberExceeded(total_shards));
     }
     let parity_shards = total_shards - data_shards;
     if is_encode_buf_overflow(data_shards, parity_shards, order) {
@@ -1230,7 +1233,9 @@ mod tests {
                     let present = total_shards - missing.count_ones() as usize;
 
                     let res = reconstruct_as(&mut shards, data_shards, gf16);
-                    if present < data_shards {
+                    if present == 0 {
+                        assert!(matches!(res, Err(LeopardError::EmptyShards)), "{res:?}");
+                    } else if present < data_shards {
                         assert!(
                             matches!(res, Err(LeopardError::TooFewShards(p, d)) if p == present && d == data_shards),
                             "{data_shards} {parity_shards} {missing:b} {res:?}"

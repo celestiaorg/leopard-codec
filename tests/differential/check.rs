@@ -1,4 +1,4 @@
-//! Comparison with klauspost/reedsolomon on arbitrary, mostly invalid, input.
+//! Comparison with klauspost/reedsolomon on arbitrary input.
 //!
 //! Shared by the proptests and the fuzz target.
 
@@ -35,16 +35,30 @@ pub fn check(input: &Input) {
     }
     let mut go_shards = shards.clone();
 
-    let res = if gf16 {
-        leopard_codec::encode_gf16(&mut shards, data_shards)
+    type Codec<E> = fn(&mut [Vec<u8>], usize) -> Result<(), E>;
+    let (encode, reconstruct, go_encode, go_reconstruct): (
+        Codec<LeopardError>,
+        Codec<LeopardError>,
+        Codec<GoError>,
+        Codec<GoError>,
+    ) = if gf16 {
+        (
+            leopard_codec::encode_gf16,
+            leopard_codec::reconstruct_gf16,
+            go_leopard::encode_gf16,
+            go_leopard::reconstruct_gf16,
+        )
     } else {
-        leopard_codec::encode(&mut shards, data_shards)
+        (
+            leopard_codec::encode,
+            leopard_codec::reconstruct,
+            go_leopard::encode,
+            go_leopard::reconstruct,
+        )
     };
-    let go_res = if gf16 {
-        go_leopard::encode_gf16(&mut go_shards, data_shards)
-    } else {
-        go_leopard::encode(&mut go_shards, data_shards)
-    };
+
+    let res = encode(&mut shards, data_shards);
+    let go_res = go_encode(&mut go_shards, data_shards);
     compare(input, "encode", res, go_res);
     assert!(shards == go_shards, "encoded shards differ: {input:?}");
 
@@ -53,16 +67,8 @@ pub fn check(input: &Input) {
     }
     let mut go_shards = shards.clone();
 
-    let res = if gf16 {
-        leopard_codec::reconstruct_gf16(&mut shards, data_shards)
-    } else {
-        leopard_codec::reconstruct(&mut shards, data_shards)
-    };
-    let go_res = if gf16 {
-        go_leopard::reconstruct_gf16(&mut go_shards, data_shards)
-    } else {
-        go_leopard::reconstruct(&mut go_shards, data_shards)
-    };
+    let res = reconstruct(&mut shards, data_shards);
+    let go_res = go_reconstruct(&mut go_shards, data_shards);
     compare(input, "reconstruct", res, go_res);
     assert!(
         shards == go_shards,
@@ -82,28 +88,19 @@ fn compare(
         return;
     }
 
-    let expected = res
-        .as_ref()
-        .map(|_| ())
-        .map_err(|error| go_error(error, input));
+    let expected = res.as_ref().map(|_| ()).map_err(go_error);
     assert_eq!(go_res, expected, "{operation} of {input:?}: {res:?}");
 }
 
 /// The error of Go equivalent to the one of this crate.
-fn go_error(error: &LeopardError, input: &Input) -> GoError {
-    let invalid_data_shards = input.data_shards == 0 || input.data_shards >= input.total_shards;
-
+fn go_error(error: &LeopardError) -> GoError {
     match error {
-        // Go validates the amount of data shards before the total one
-        LeopardError::MaxShardNumberExceeded(_) if invalid_data_shards => GoError::InvShardNum,
         LeopardError::MaxShardNumberExceeded(_) => GoError::MaxShardNum,
         LeopardError::InvalidDataShards(..) => GoError::InvShardNum,
         LeopardError::UnsupportedShardsAmounts(..) => GoError::InvShardCombo,
         LeopardError::EmptyShards => GoError::ShardNoData,
         LeopardError::UnequalShardsLengths => GoError::ShardSize,
         LeopardError::InvalidShardSize(_) => GoError::InvalidShardSize,
-        // all the shards are missing
-        LeopardError::TooFewShards(0, _) => GoError::ShardNoData,
         LeopardError::TooFewShards(..) => GoError::TooFewShards,
     }
 }

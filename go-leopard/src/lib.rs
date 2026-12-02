@@ -93,8 +93,8 @@ fn call(go_fn: GoFn, shards: &mut [Vec<u8>], data_shards: usize, gf16: bool) -> 
     match res {
         0 => {
             for (shard, len) in shards.iter_mut().zip(lens) {
-                assert!(len as usize <= shard.capacity());
-                // SAFETY: Go initialized that many bytes, and they fit
+                // SAFETY: Go initialized that many bytes, and they fit, as it only
+                // writes the missing shards, at the size reserved above
                 unsafe { shard.set_len(len as usize) };
             }
             Ok(())

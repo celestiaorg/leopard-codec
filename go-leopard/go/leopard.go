@@ -12,8 +12,6 @@ import (
 // keep in sync with the Error enum of the rust wrapper
 func errCode(err error) int {
 	switch {
-	case err == nil:
-		return 0
 	case errors.Is(err, reedsolomon.ErrInvShardNum):
 		return 1
 	case errors.Is(err, reedsolomon.ErrMaxShardNum):
@@ -41,7 +39,6 @@ func newCodec(data_shards uint, total_shards uint, gf16 uint) (reedsolomon.Encod
 	return reedsolomon.New(int(data_shards), int(total_shards)-int(data_shards), opt)
 }
 
-// copy shards to go, the empty ones become nil
 func load(input []*byte, lens []uint) [][]byte {
 	shards := make([][]byte, len(input))
 	for i := range input {
@@ -53,7 +50,6 @@ func load(input []*byte, lens []uint) [][]byte {
 	return shards
 }
 
-// copy shards back to the input ptr, updating their lengths
 func store(input []*byte, lens []uint, shards [][]byte) {
 	for i := range input {
 		lens[i] = uint(len(shards[i]))

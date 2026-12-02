@@ -16,6 +16,13 @@ fn shard_size() -> impl Strategy<Value = usize> {
     ]
 }
 
+fn data_shards(total_shards: usize, max_shards: usize) -> impl Strategy<Value = usize> {
+    prop_oneof![
+        4 => 1..total_shards.max(2),
+        1 => 0..=max_shards,
+    ]
+}
+
 fn odd_shard(max_shards: usize) -> impl Strategy<Value = Option<(usize, usize)>> {
     option::weighted(
         0.2,
@@ -33,7 +40,7 @@ fn missing(max_shards: usize) -> impl Strategy<Value = Vec<usize>> {
 #[proptest]
 fn same_as_go_on_arbitrary_input(
     #[strategy(0usize..=300)] total_shards: usize,
-    #[strategy(0usize..=300)] data_shards: usize,
+    #[strategy(data_shards(#total_shards, 300))] data_shards: usize,
     #[strategy(shard_size())] shard_size: usize,
     #[strategy(odd_shard(300))] odd_shard: Option<(usize, usize)>,
     #[strategy(missing(300))] missing: Vec<usize>,
@@ -54,7 +61,7 @@ fn same_as_go_on_arbitrary_input(
 #[proptest(cases = 16)]
 fn same_as_go_on_arbitrary_large_input(
     #[strategy(0usize..=66000)] total_shards: usize,
-    #[strategy(0usize..=66000)] data_shards: usize,
+    #[strategy(data_shards(#total_shards, 66000))] data_shards: usize,
     #[strategy(shard_size())] shard_size: usize,
     #[strategy(odd_shard(66000))] odd_shard: Option<(usize, usize)>,
     #[strategy(missing(66000))] missing: Vec<usize>,
