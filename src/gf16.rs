@@ -49,34 +49,27 @@ impl Field for Gf16 {
     }
 
     fn mul_add(x: &mut [u8], y: &[u8], log_m: u16) {
-        let tables = &*TABLES;
-
-        for (x, y) in x.chunks_exact_mut(64).zip(y.chunks_exact(64)) {
-            let (x_lo, x_hi) = x.split_at_mut(32);
-            let (y_lo, y_hi) = y.split_at(32);
-
-            for i in 0..32 {
-                let elem = u16::from_le_bytes([y_lo[i], y_hi[i]]);
-                let [lo, hi] = mul_log(&tables.log, &tables.exp, elem, log_m).to_le_bytes();
-                x_lo[i] ^= lo;
-                x_hi[i] ^= hi;
-            }
-        }
+        mul_with(x, y, log_m, |x, product| *x ^= product);
     }
 
     fn mul(out: &mut [u8], input: &[u8], log_m: u16) {
-        let tables = &*TABLES;
+        mul_with(out, input, log_m, |out, product| *out = product);
+    }
+}
 
-        for (out, input) in out.chunks_exact_mut(64).zip(input.chunks_exact(64)) {
-            let (out_lo, out_hi) = out.split_at_mut(32);
-            let (in_lo, in_hi) = input.split_at(32);
+/// Applies `op` to each byte of `out` and the matching byte of `input[] * exp(log_m)`.
+fn mul_with(out: &mut [u8], input: &[u8], log_m: u16, op: impl Fn(&mut u8, u8)) {
+    let tables = &*TABLES;
 
-            for i in 0..32 {
-                let elem = u16::from_le_bytes([in_lo[i], in_hi[i]]);
-                let [lo, hi] = mul_log(&tables.log, &tables.exp, elem, log_m).to_le_bytes();
-                out_lo[i] = lo;
-                out_hi[i] = hi;
-            }
+    for (out, input) in out.chunks_exact_mut(64).zip(input.chunks_exact(64)) {
+        let (out_lo, out_hi) = out.split_at_mut(32);
+        let (in_lo, in_hi) = input.split_at(32);
+
+        for i in 0..32 {
+            let elem = u16::from_le_bytes([in_lo[i], in_hi[i]]);
+            let [lo, hi] = mul_log(&tables.log, &tables.exp, elem, log_m).to_le_bytes();
+            op(&mut out_lo[i], lo);
+            op(&mut out_hi[i], hi);
         }
     }
 }
