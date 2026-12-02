@@ -34,10 +34,6 @@ pub enum LeopardError {
     #[error("Invalid number of data shards ({0}) for {1} total shards")]
     InvalidDataShards(usize, usize),
 
-    /// Maximum number of parity shards exceeded.
-    #[error("Maximum parity shard number ({0}) exceeded: {1}")]
-    MaxParityShardNumberExceeded(usize, usize),
-
     /// This amount of (data, parity) shards is not supported by Leopard algorithm
     /// and would result in out-of-bounds access during encoding or reconstruction.
     /// Please try using different amounts of shards.
@@ -166,12 +162,6 @@ fn check_params(total_shards: usize, data_shards: usize) -> Result<()> {
         return Err(LeopardError::InvalidDataShards(data_shards, total_shards));
     }
     let parity_shards = total_shards - data_shards;
-    if parity_shards > data_shards {
-        return Err(LeopardError::MaxParityShardNumberExceeded(
-            parity_shards,
-            data_shards,
-        ));
-    }
     if is_encode_buf_overflow(data_shards, parity_shards) {
         return Err(LeopardError::UnsupportedShardsAmounts(
             data_shards,
@@ -986,7 +976,7 @@ mod tests {
     fn all_supported_amounts() {
         let mut rng = StdRng::seed_from_u64(0);
         for data_shards in 1..ORDER {
-            for parity_shards in 1..=data_shards.min(ORDER - data_shards) {
+            for parity_shards in 1..=ORDER - data_shards {
                 if !is_encode_buf_overflow(data_shards, parity_shards) {
                     check_amounts(&mut rng, data_shards, parity_shards, 64);
                 }
@@ -1007,6 +997,12 @@ mod tests {
             // an extended data square of celestia with 512 bytes shares
             (256, 256, 512),
             (512, 512, 512),
+            // more parity than data
+            (1, 256, 64),
+            (4, 508, 64),
+            (3, 1000, 64),
+            (4096, 12288, 64),
+            (1, 32768, 64),
             // not a power of two
             (300, 7, 64),
             (1000, 999, 128),
@@ -1036,15 +1032,7 @@ mod tests {
         go_leopard::encode(&mut expected, data_shards, shard_size).unwrap();
         assert!(encoded == expected, "{data_shards} {parity_shards}");
 
-        let patterns: [Vec<usize>; 4] = [
-            (data_shards..total_shards).collect(),
-            (0..parity_shards).collect(),
-            (data_shards - parity_shards..data_shards).collect(),
-            (0..parity_shards)
-                .map(|i| i * total_shards / parity_shards)
-                .collect(),
-        ];
-        for missing in patterns {
+        for missing in erasure_patterns(data_shards, parity_shards) {
             let mut shards = encoded.clone();
             for &idx in &missing {
                 shards[idx] = vec![];
@@ -1087,17 +1075,6 @@ mod tests {
             );
         }
 
-        let res = encode(&mut shards(3, 64), 1);
-        assert!(
-            matches!(res, Err(MaxParityShardNumberExceeded(2, 1))),
-            "{res:?}"
-        );
-        let res = reconstruct(&mut shards(3, 64), 1);
-        assert!(
-            matches!(res, Err(MaxParityShardNumberExceeded(2, 1))),
-            "{res:?}"
-        );
-
         let res = encode(&mut shards(256, 64), 200);
         assert!(
             matches!(res, Err(UnsupportedShardsAmounts(200, 56))),
@@ -1106,6 +1083,11 @@ mod tests {
         let res = reconstruct(&mut with_missing(shards(256, 64), 1), 200);
         assert!(
             matches!(res, Err(UnsupportedShardsAmounts(200, 56))),
+            "{res:?}"
+        );
+        let res = encode(&mut shards(256, 64), 127);
+        assert!(
+            matches!(res, Err(UnsupportedShardsAmounts(127, 129))),
             "{res:?}"
         );
         let res = encode(&mut shards(65535, 64), 40000);
@@ -1181,13 +1163,8 @@ mod tests {
     #[test]
     fn overflow_detection() {
         for data_shards in 1..ORDER {
-            for parity_shards in 1..=data_shards {
+            for parity_shards in 1..=ORDER - data_shards {
                 let total_shards = data_shards + parity_shards;
-
-                // too many shards
-                if total_shards > ORDER {
-                    continue;
-                }
 
                 let overflow = is_encode_buf_overflow(data_shards, parity_shards);
 
@@ -1209,12 +1186,12 @@ mod tests {
     #[arbitrary(args = TestCaseArgs)]
     #[filter(!is_encode_buf_overflow(#data_shards, #parity_shards))]
     struct TestCase {
-        #[strategy(args.min_total_shards.div_ceil(2)..args.max_total_shards)]
+        #[strategy(1..args.max_total_shards)]
         data_shards: usize,
 
         #[strategy(
             args.min_total_shards.saturating_sub(#data_shards).max(1)
-                ..=(args.max_total_shards - #data_shards).min(#data_shards)
+                ..=args.max_total_shards - #data_shards
         )]
         parity_shards: usize,
 
@@ -1249,6 +1226,20 @@ mod tests {
         max_total_shards: 4096,
         max_shard_size: 8,
     };
+
+    /// Deterministic erasures of as many shards as can be lost: all the parity,
+    /// the leading shards, the trailing data and shards spread evenly.
+    fn erasure_patterns(data_shards: usize, parity_shards: usize) -> [Vec<usize>; 4] {
+        let total_shards = data_shards + parity_shards;
+        [
+            (data_shards..total_shards).collect(),
+            (0..parity_shards).collect(),
+            (data_shards.saturating_sub(parity_shards)..data_shards).collect(),
+            (0..parity_shards)
+                .map(|i| i * total_shards / parity_shards)
+                .collect(),
+        ]
+    }
 
     fn random_shards(rng: &mut impl Rng, shards: usize, shard_size: usize) -> Vec<Vec<u8>> {
         (0..shards)
