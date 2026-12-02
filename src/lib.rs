@@ -1124,6 +1124,111 @@ mod tests {
         }
     }
 
+    /// Each 64 bytes of the shards are encoded independently of the others,
+    /// which holds only if elements of the fields are laid out within them.
+    #[test]
+    fn encode_is_column_independent() {
+        const COLUMNS: usize = 5;
+        let mut rng = StdRng::seed_from_u64(0);
+
+        for (data_shards, parity_shards, gf16) in [
+            (4, 4, false),
+            (100, 28, false),
+            (300, 7, false),
+            (4, 12, true),
+            (200, 56, true),
+        ] {
+            let mut shards = random_shards(&mut rng, data_shards + parity_shards, COLUMNS * 64);
+            let original = shards.clone();
+            encode_as(&mut shards, data_shards, gf16).unwrap();
+
+            for column in 0..COLUMNS {
+                let range = column * 64..(column + 1) * 64;
+                let mut column: Vec<_> = original
+                    .iter()
+                    .map(|shard| shard[range.clone()].to_vec())
+                    .collect();
+                encode_as(&mut column, data_shards, gf16).unwrap();
+
+                for (column, shard) in column.iter().zip(&shards) {
+                    assert!(column[..] == shard[range.clone()]);
+                }
+            }
+        }
+    }
+
+    /// Every possible set of missing shards.
+    #[test]
+    fn all_erasures_of_small_amounts() {
+        let mut rng = StdRng::seed_from_u64(0);
+        let amounts = [
+            (1, 1),
+            (1, 3),
+            (2, 2),
+            (3, 2),
+            (2, 3),
+            (4, 4),
+            (5, 3),
+            (3, 6),
+        ];
+
+        for gf16 in [false, true] {
+            for (data_shards, parity_shards) in amounts {
+                let total_shards = data_shards + parity_shards;
+                let mut encoded = random_shards(&mut rng, total_shards, 64);
+                encode_as(&mut encoded, data_shards, gf16).unwrap();
+
+                for missing in 1u32..1 << total_shards {
+                    let mut shards = encoded.clone();
+                    for shard in (0..total_shards).filter(|i| missing >> i & 1 == 1) {
+                        shards[shard] = vec![];
+                    }
+                    let present = total_shards - missing.count_ones() as usize;
+
+                    let res = reconstruct_as(&mut shards, data_shards, gf16);
+                    if present < data_shards {
+                        assert!(
+                            matches!(res, Err(LeopardError::TooFewShards(p, d)) if p == present && d == data_shards),
+                            "{data_shards} {parity_shards} {missing:b} {res:?}"
+                        );
+                    } else {
+                        res.unwrap();
+                        assert!(
+                            shards == encoded,
+                            "{data_shards} {parity_shards} {missing:b}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Each of the shards missing alone.
+    #[test]
+    fn single_erasures() {
+        let mut rng = StdRng::seed_from_u64(0);
+
+        for (data_shards, parity_shards, gf16) in [
+            (100, 28, false),
+            (128, 128, false),
+            (129, 128, false),
+            (300, 7, false),
+            (4, 12, true),
+            (200, 56, true),
+        ] {
+            let total_shards = data_shards + parity_shards;
+            let mut encoded = random_shards(&mut rng, total_shards, 64);
+            encode_as(&mut encoded, data_shards, gf16).unwrap();
+
+            for missing in 0..total_shards {
+                let mut shards = encoded.clone();
+                shards[missing] = vec![];
+                reconstruct_as(&mut shards, data_shards, gf16).unwrap();
+                assert!(shards == encoded, "{data_shards} {parity_shards} {missing}");
+            }
+        }
+    }
+
     #[test]
     fn reconstruct_with_all_shards_present_is_noop() {
         let mut rng = StdRng::seed_from_u64(0);
