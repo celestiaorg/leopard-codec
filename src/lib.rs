@@ -992,7 +992,7 @@ mod tests {
         encode_as(&mut shards, data_shards, gf16).unwrap();
 
         let mut expected = test_shards;
-        go_encode_as(&mut expected, data_shards, shard_size, gf16);
+        go_encode_as(&mut expected, data_shards, gf16);
 
         if expected != shards {
             panic!("Go and Rust encoding differ for {input:#?}")
@@ -1113,7 +1113,7 @@ mod tests {
         let mut encoded = random_shards(rng, total_shards, shard_size);
         let mut expected = encoded.clone();
         encode(&mut encoded, data_shards).unwrap();
-        go_leopard::encode(&mut expected, data_shards, shard_size).unwrap();
+        go_leopard::encode(&mut expected, data_shards).unwrap();
         assert!(encoded == expected, "{data_shards} {parity_shards}");
 
         for missing in erasure_patterns(data_shards, parity_shards) {
@@ -1155,7 +1155,7 @@ mod tests {
             let mut expected = encoded.clone();
             let codec = Leopard::<Gf16>::new(data_shards, parity_shards).unwrap();
             codec.encode(&mut encoded).unwrap();
-            go_leopard::encode_gf16(&mut expected, data_shards, shard_size).unwrap();
+            go_leopard::encode_gf16(&mut expected, data_shards).unwrap();
             assert!(encoded == expected, "{data_shards} {parity_shards}");
 
             for missing in erasure_patterns(data_shards, parity_shards) {
@@ -1804,11 +1804,11 @@ mod tests {
         }
     }
 
-    fn go_encode_as(shards: &mut [Vec<u8>], data_shards: usize, shard_size: usize, gf16: bool) {
+    fn go_encode_as(shards: &mut [Vec<u8>], data_shards: usize, gf16: bool) {
         if gf16 {
-            go_leopard::encode_gf16(shards, data_shards, shard_size).unwrap()
+            go_leopard::encode_gf16(shards, data_shards).unwrap()
         } else {
-            go_leopard::encode(shards, data_shards, shard_size).unwrap()
+            go_leopard::encode(shards, data_shards).unwrap()
         }
     }
 
