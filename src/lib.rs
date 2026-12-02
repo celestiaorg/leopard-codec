@@ -1476,6 +1476,66 @@ mod tests {
         assert!(matches!(res, Err(TooFewShards(1, 2))), "{res:?}");
     }
 
+    #[test]
+    fn error_messages() {
+        use LeopardError::*;
+
+        let messages = [
+            (
+                MaxShardNumberExceeded(65537),
+                "Maximum shard number (65536) exceeded: 65537",
+            ),
+            (
+                InvalidDataShards(5, 4),
+                "Invalid number of data shards (5) for 4 total shards",
+            ),
+            (
+                UnsupportedShardsAmounts(200, 56),
+                "Unsupported number of data (200) and parity (56) shards",
+            ),
+            (EmptyShards, "Shards contain no data"),
+            (UnequalShardsLengths, "Shards of different lengths found"),
+            (
+                InvalidShardSize(65),
+                "Shard size (65) should be a multiple of 64",
+            ),
+            (
+                TooFewShards(1, 2),
+                "Too few shards (1) to reconstruct data, at least 2 needed",
+            ),
+        ];
+        for (error, message) in messages {
+            assert_eq!(error.to_string(), message);
+        }
+    }
+
+    #[test]
+    fn shards_in_different_containers() {
+        let mut rng = StdRng::seed_from_u64(0);
+        let mut vecs = random_shards(&mut rng, 8, 64);
+
+        let mut arrays: Vec<[u8; 64]> = vecs.iter().map(|s| s[..].try_into().unwrap()).collect();
+        let mut boxes: Vec<Box<[u8]>> = vecs.iter().map(|s| s[..].into()).collect();
+        let mut flat = vecs.concat();
+        let mut slices: Vec<&mut [u8]> = flat.chunks_exact_mut(64).collect();
+
+        encode(&mut vecs, 4).unwrap();
+        encode(&mut arrays, 4).unwrap();
+        encode(&mut boxes, 4).unwrap();
+        encode(&mut slices, 4).unwrap();
+
+        assert!(vecs.iter().eq(arrays.iter()));
+        assert!(vecs.concat() == boxes.concat());
+        assert!(vecs.concat() == flat);
+
+        let mut shards = vecs.clone();
+        shards[1].clear();
+        shards[6].clear();
+        let mut refs: Vec<&mut Vec<u8>> = shards.iter_mut().collect();
+        reconstruct(&mut refs, 4).unwrap();
+        assert!(shards == vecs);
+    }
+
     /// Errors are expected, panics are bugs.
     #[proptest]
     fn arbitrary_input_never_panics(
