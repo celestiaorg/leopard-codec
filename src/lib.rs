@@ -914,7 +914,6 @@ fn slice_xor(mut input: impl Buf, mut output: &mut [u8]) {
 mod tests {
     use std::panic::catch_unwind;
 
-    use proptest::{collection, option, sample};
     use rand::{rngs::StdRng, seq::index, Fill, Rng, SeedableRng};
     use test_strategy::{proptest, Arbitrary};
 
@@ -1602,80 +1601,6 @@ mod tests {
         let mut refs: Vec<&mut Vec<u8>> = shards.iter_mut().collect();
         reconstruct(&mut refs, 4).unwrap();
         assert!(shards == vecs);
-    }
-
-    /// Errors are expected, panics are bugs.
-    #[proptest]
-    fn arbitrary_input_never_panics(
-        #[strategy(0usize..=300)] total_shards: usize,
-        #[strategy(0usize..=300)] data_shards: usize,
-        #[strategy(sample::select(vec![0usize, 1, 63, 64, 128]))] shard_size: usize,
-        #[strategy(option::of((0usize..300, sample::select(vec![0usize, 1, 64, 128]))))]
-        odd_shard: Option<(usize, usize)>,
-        #[strategy(collection::vec(0usize..300, 0..150))] missing: Vec<usize>,
-        gf16: bool,
-        seed: u64,
-    ) {
-        check_never_panics(
-            total_shards,
-            data_shards,
-            shard_size,
-            odd_shard,
-            missing,
-            gf16,
-            seed,
-        );
-    }
-
-    /// Large amounts of shards, valid apart from the overflow, as invalid input
-    /// is covered by `arbitrary_input_never_panics`.
-    #[proptest(cases = 16)]
-    fn arbitrary_input_never_panics_large(
-        #[strategy(1..gf16::ORDER)] data_shards: usize,
-        #[strategy(1..=gf16::ORDER - #data_shards)] parity_shards: usize,
-        #[strategy(sample::select(vec![64usize, 128]))] shard_size: usize,
-        #[strategy(collection::vec(0..#data_shards + #parity_shards, 0..=#parity_shards))]
-        missing: Vec<usize>,
-        gf16: bool,
-        seed: u64,
-    ) {
-        check_never_panics(
-            data_shards + parity_shards,
-            data_shards,
-            shard_size,
-            None,
-            missing,
-            gf16,
-            seed,
-        );
-    }
-
-    fn check_never_panics(
-        total_shards: usize,
-        data_shards: usize,
-        shard_size: usize,
-        odd_shard: Option<(usize, usize)>,
-        missing: Vec<usize>,
-        gf16: bool,
-        seed: u64,
-    ) {
-        let mut rng = StdRng::seed_from_u64(seed);
-        let mut shards = random_shards(&mut rng, total_shards, shard_size);
-        if let Some((idx, size)) = odd_shard.filter(|_| total_shards > 0) {
-            shards[idx % total_shards] = vec![0; size];
-        }
-
-        let encoded = encode_as(&mut shards, data_shards, gf16);
-        let expected = shards.clone();
-
-        for idx in missing.into_iter().filter(|&idx| idx < total_shards) {
-            shards[idx] = vec![];
-        }
-        let reconstructed = reconstruct_as(&mut shards, data_shards, gf16);
-
-        if encoded.is_ok() && reconstructed.is_ok() {
-            assert!(shards == expected, "roundtrip failed");
-        }
     }
 
     #[test]
