@@ -66,14 +66,34 @@ pub type Result<T, E = LeopardError> = std::result::Result<T, E>;
 /// and the rest as parity shards.
 ///
 /// Up to 256 total shards are encoded with the 8-bit leopard algorithm,
-/// more than that with the 16-bit one, the same way as `klauspost/reedsolomon` does.
+/// more than that with the 16-bit one, the same way as `klauspost/reedsolomon` does
+/// with the `WithLeopardGF(true)` option.
 ///
 /// # Errors
 ///
 /// If the amounts of data and parity shards are invalid or unsupported,
 /// or shards were of incorrect or different lengths.
 pub fn encode(shards: &mut [impl AsMut<[u8]>], data_shards: usize) -> Result<()> {
-    check_params(shards.len(), data_shards)?;
+    let gf16 = shards.len() > ORDER;
+    encode_with(shards, data_shards, gf16)
+}
+
+/// Encode parity data into given shards, always using the 16-bit leopard algorithm.
+///
+/// Same as [`encode`], but compatible with `klauspost/reedsolomon` created
+/// with the `WithLeopardGF16(true)` option. For up to 256 total shards the result
+/// differs from the one of [`encode`].
+///
+/// # Errors
+///
+/// If the amounts of data and parity shards are invalid or unsupported,
+/// or shards were of incorrect or different lengths.
+pub fn encode_gf16(shards: &mut [impl AsMut<[u8]>], data_shards: usize) -> Result<()> {
+    encode_with(shards, data_shards, true)
+}
+
+fn encode_with(shards: &mut [impl AsMut<[u8]>], data_shards: usize, gf16: bool) -> Result<()> {
+    check_params(shards.len(), data_shards, gf16)?;
 
     let mut shards: Vec<&mut [u8]> = shards.iter_mut().map(|shard| shard.as_mut()).collect();
     let shard_size = check_shards(&shards, false)?;
@@ -82,7 +102,7 @@ pub fn encode(shards: &mut [impl AsMut<[u8]>], data_shards: usize) -> Result<()>
         return Err(LeopardError::InvalidShardSize(shard_size));
     }
 
-    if shards.len() > ORDER {
+    if gf16 {
         encode_inner::<Gf16>(&mut shards, data_shards, shard_size);
     } else {
         encode_inner::<Gf8>(&mut shards, data_shards, shard_size);
@@ -154,7 +174,7 @@ fn encode_inner<F: Field>(shards: &mut [&mut [u8]], data_shards: usize, shard_si
 }
 
 /// Validates shards amounts.
-fn check_params(total_shards: usize, data_shards: usize) -> Result<()> {
+fn check_params(total_shards: usize, data_shards: usize, gf16: bool) -> Result<()> {
     if total_shards > gf16::ORDER {
         return Err(LeopardError::MaxShardNumberExceeded(total_shards));
     }
@@ -162,7 +182,8 @@ fn check_params(total_shards: usize, data_shards: usize) -> Result<()> {
         return Err(LeopardError::InvalidDataShards(data_shards, total_shards));
     }
     let parity_shards = total_shards - data_shards;
-    if is_encode_buf_overflow(data_shards, parity_shards) {
+    let order = if gf16 { gf16::ORDER } else { ORDER };
+    if is_encode_buf_overflow(data_shards, parity_shards, order) {
         return Err(LeopardError::UnsupportedShardsAmounts(
             data_shards,
             parity_shards,
@@ -174,12 +195,7 @@ fn check_params(total_shards: usize, data_shards: usize) -> Result<()> {
 /// Leopard requires `ceil_pow2(parity_shards) + data_shards` to not exceed the order
 /// of the field: the encoder indexes the fft skew table up to that bound and the decoder
 /// works on `ceil_pow2(m + data_shards)` rows with order-sized error locators.
-fn is_encode_buf_overflow(data_shards: usize, parity_shards: usize) -> bool {
-    let order = if data_shards + parity_shards > ORDER {
-        gf16::ORDER
-    } else {
-        ORDER
-    };
+fn is_encode_buf_overflow(data_shards: usize, parity_shards: usize, order: usize) -> bool {
     ceil_pow2(parity_shards) + data_shards > order
 }
 
@@ -199,7 +215,30 @@ fn is_encode_buf_overflow(data_shards: usize, parity_shards: usize) -> bool {
 /// too few shards are present to reconstruct original data,
 /// or shards were of incorrect or different lengths.
 pub fn reconstruct(shards: &mut [impl AsMut<Vec<u8>>], data_shards: usize) -> Result<()> {
-    check_params(shards.len(), data_shards)?;
+    let gf16 = shards.len() > ORDER;
+    reconstruct_with(shards, data_shards, gf16)
+}
+
+/// Reconstructs original shards from the provided slice, always using the 16-bit
+/// leopard algorithm.
+///
+/// Same as [`reconstruct`], but for the shards encoded with [`encode_gf16`].
+///
+/// # Errors
+///
+/// If the amounts of data and parity shards are invalid or unsupported,
+/// too few shards are present to reconstruct original data,
+/// or shards were of incorrect or different lengths.
+pub fn reconstruct_gf16(shards: &mut [impl AsMut<Vec<u8>>], data_shards: usize) -> Result<()> {
+    reconstruct_with(shards, data_shards, true)
+}
+
+fn reconstruct_with(
+    shards: &mut [impl AsMut<Vec<u8>>],
+    data_shards: usize,
+    gf16: bool,
+) -> Result<()> {
+    check_params(shards.len(), data_shards, gf16)?;
 
     let mut shards: Vec<_> = shards.iter_mut().map(|shard| shard.as_mut()).collect();
     let shard_size = check_shards(&shards, true)?;
@@ -219,7 +258,7 @@ pub fn reconstruct(shards: &mut [impl AsMut<Vec<u8>>], data_shards: usize) -> Re
         return Err(LeopardError::InvalidShardSize(shard_size));
     }
 
-    if shards.len() > ORDER {
+    if gf16 {
         reconstruct_inner::<Gf16>(&mut shards, data_shards, shard_size);
     } else {
         reconstruct_inner::<Gf8>(&mut shards, data_shards, shard_size);
@@ -870,30 +909,45 @@ mod tests {
 
     #[proptest]
     fn go_reedsolomon_encode_compatibility(input: TestCase) {
-        check_go_reedsolomon_encode_compatibility(input);
+        check_go_reedsolomon_encode_compatibility(input, false);
     }
 
     #[proptest]
     fn go_reedsolomon_encode_compatibility_gf16(#[any(GF16)] input: TestCase) {
-        check_go_reedsolomon_encode_compatibility(input);
+        check_go_reedsolomon_encode_compatibility(input, false);
     }
 
     #[proptest]
     fn encode_reconstruct(input: TestCase) {
-        check_encode_reconstruct(input);
+        check_encode_reconstruct(input, false);
     }
 
     #[proptest]
     fn encode_reconstruct_gf16(#[any(GF16)] input: TestCase) {
-        check_encode_reconstruct(input);
+        check_encode_reconstruct(input, false);
     }
 
     #[proptest]
     fn encode_is_linear(input: TestCase) {
-        check_encode_is_linear(input);
+        check_encode_is_linear(input, false);
     }
 
-    fn check_go_reedsolomon_encode_compatibility(input: TestCase) {
+    #[proptest]
+    fn go_reedsolomon_encode_compatibility_forced_gf16(input: ForcedGf16TestCase) {
+        check_go_reedsolomon_encode_compatibility(input.into(), true);
+    }
+
+    #[proptest]
+    fn encode_reconstruct_forced_gf16(input: ForcedGf16TestCase) {
+        check_encode_reconstruct(input.into(), true);
+    }
+
+    #[proptest]
+    fn encode_is_linear_forced_gf16(input: ForcedGf16TestCase) {
+        check_encode_is_linear(input.into(), true);
+    }
+
+    fn check_go_reedsolomon_encode_compatibility(input: TestCase, gf16: bool) {
         let TestCase {
             data_shards,
             parity_shards,
@@ -905,17 +959,17 @@ mod tests {
         let test_shards = random_shards(&mut rng, total_shards, shard_size);
 
         let mut shards = test_shards.clone();
-        encode(&mut shards, data_shards).unwrap();
+        encode_as(&mut shards, data_shards, gf16).unwrap();
 
         let mut expected = test_shards;
-        go_leopard::encode(&mut expected, data_shards, shard_size).unwrap();
+        go_encode_as(&mut expected, data_shards, shard_size, gf16);
 
         if expected != shards {
             panic!("Go and Rust encoding differ for {input:#?}")
         }
     }
 
-    fn check_encode_reconstruct(input: TestCase) {
+    fn check_encode_reconstruct(input: TestCase, gf16: bool) {
         let TestCase {
             data_shards,
             parity_shards,
@@ -926,7 +980,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(seed);
         let mut shards = random_shards(&mut rng, total_shards, shard_size);
 
-        encode(&mut shards, data_shards).unwrap();
+        encode_as(&mut shards, data_shards, gf16).unwrap();
 
         let expected = shards.clone();
 
@@ -935,14 +989,14 @@ mod tests {
             shards[idx] = vec![];
         }
 
-        reconstruct(&mut shards, data_shards).unwrap();
+        reconstruct_as(&mut shards, data_shards, gf16).unwrap();
 
         if expected != shards {
             panic!("shares differ after reconstruction");
         }
     }
 
-    fn check_encode_is_linear(input: TestCase) {
+    fn check_encode_is_linear(input: TestCase, gf16: bool) {
         let TestCase {
             data_shards,
             parity_shards,
@@ -959,10 +1013,10 @@ mod tests {
             parity.fill(0xff);
         }
 
-        encode(&mut a, data_shards).unwrap();
-        encode(&mut b, data_shards).unwrap();
-        encode(&mut a_xor_b, data_shards).unwrap();
-        encode(&mut zeros, data_shards).unwrap();
+        encode_as(&mut a, data_shards, gf16).unwrap();
+        encode_as(&mut b, data_shards, gf16).unwrap();
+        encode_as(&mut a_xor_b, data_shards, gf16).unwrap();
+        encode_as(&mut zeros, data_shards, gf16).unwrap();
 
         assert!(zeros.iter().flatten().all(|&x| x == 0));
         for i in data_shards..total_shards {
@@ -977,7 +1031,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0);
         for data_shards in 1..ORDER {
             for parity_shards in 1..=ORDER - data_shards {
-                if !is_encode_buf_overflow(data_shards, parity_shards) {
+                if !is_encode_buf_overflow(data_shards, parity_shards, ORDER) {
                     check_amounts(&mut rng, data_shards, parity_shards, 64);
                 }
             }
@@ -1042,6 +1096,60 @@ mod tests {
                 shards == encoded,
                 "{data_shards} {parity_shards} {missing:?}"
             );
+        }
+    }
+
+    /// The 16-bit field with amounts of shards which default to the 8-bit one,
+    /// against Go, with deterministic worst-case erasure patterns.
+    #[test]
+    fn forced_gf16_amounts() {
+        let mut rng = StdRng::seed_from_u64(0);
+        let small = (1..=24).flat_map(|data| (1..=24).map(move |parity| (data, parity, 64)));
+        let amounts = [
+            // amounts used by rsema1d of celestia-app and lumina
+            (4, 12, 256),
+            (8, 24, 256),
+            (16, 48, 512),
+            (32, 96, 128),
+            (64, 192, 64),
+            (33, 17, 64),
+            (127, 129, 64),
+            // not supported by the 8-bit field
+            (200, 56, 64),
+            (1, 255, 64),
+        ];
+
+        for (data_shards, parity_shards, shard_size) in small.chain(amounts) {
+            let total_shards = data_shards + parity_shards;
+            let mut encoded = random_shards(&mut rng, total_shards, shard_size);
+            let mut expected = encoded.clone();
+            encode_gf16(&mut encoded, data_shards).unwrap();
+            go_leopard::encode_gf16(&mut expected, data_shards, shard_size).unwrap();
+            assert!(encoded == expected, "{data_shards} {parity_shards}");
+
+            for missing in erasure_patterns(data_shards, parity_shards) {
+                let mut shards = encoded.clone();
+                for &idx in &missing {
+                    shards[idx] = vec![];
+                }
+                reconstruct_gf16(&mut shards, data_shards).unwrap();
+                assert!(shards == encoded, "{data_shards} {parity_shards}");
+            }
+        }
+    }
+
+    /// The fields are not interchangeable, unless the 16-bit one is the default.
+    #[test]
+    fn forced_gf16_differs_from_default_only_for_small_amounts() {
+        let mut rng = StdRng::seed_from_u64(0);
+        for (data_shards, parity_shards, differs) in
+            [(4, 4, true), (128, 128, true), (129, 128, false)]
+        {
+            let mut default = random_shards(&mut rng, data_shards + parity_shards, 64);
+            let mut forced = default.clone();
+            encode(&mut default, data_shards).unwrap();
+            encode_gf16(&mut forced, data_shards).unwrap();
+            assert_eq!(default != forced, differs, "{data_shards} {parity_shards}");
         }
     }
 
@@ -1110,6 +1218,16 @@ mod tests {
             matches!(res, Err(UnsupportedShardsAmounts(32769, 32767))),
             "{res:?}"
         );
+        // too many for the 8-bit field only
+        encode_gf16(&mut shards(256, 64), 200).unwrap();
+        reconstruct_gf16(&mut with_missing(shards(256, 64), 1), 200).unwrap();
+        let res = encode_gf16(&mut shards(65535, 64), 40000);
+        assert!(
+            matches!(res, Err(UnsupportedShardsAmounts(40000, 25535))),
+            "{res:?}"
+        );
+        let res = reconstruct_gf16(&mut with_missing(shards(4, 64), 3), 2);
+        assert!(matches!(res, Err(TooFewShards(1, 2))), "{res:?}");
 
         let res = encode(&mut shards(4, 0), 2);
         assert!(matches!(res, Err(EmptyShards)), "{res:?}");
@@ -1166,7 +1284,7 @@ mod tests {
             for parity_shards in 1..=ORDER - data_shards {
                 let total_shards = data_shards + parity_shards;
 
-                let overflow = is_encode_buf_overflow(data_shards, parity_shards);
+                let overflow = is_encode_buf_overflow(data_shards, parity_shards, ORDER);
 
                 let result = catch_unwind(|| {
                     let mut shards = vec![vec![0u8; 64]; total_shards];
@@ -1184,7 +1302,11 @@ mod tests {
 
     #[derive(Arbitrary, Debug)]
     #[arbitrary(args = TestCaseArgs)]
-    #[filter(!is_encode_buf_overflow(#data_shards, #parity_shards))]
+    #[filter(!is_encode_buf_overflow(
+        #data_shards,
+        #parity_shards,
+        if #data_shards + #parity_shards > ORDER { gf16::ORDER } else { ORDER },
+    ))]
     struct TestCase {
         #[strategy(1..args.max_total_shards)]
         data_shards: usize,
@@ -1226,6 +1348,57 @@ mod tests {
         max_total_shards: 4096,
         max_shard_size: 8,
     };
+
+    /// Amounts of shards which default to the 8-bit field, including the ones it can't handle.
+    #[derive(Arbitrary, Debug)]
+    struct ForcedGf16TestCase {
+        #[strategy(1..ORDER)]
+        data_shards: usize,
+
+        #[strategy(1..=ORDER - #data_shards)]
+        parity_shards: usize,
+
+        #[strategy(1usize..=16)]
+        #[map(|x| x * 64)]
+        shard_size: usize,
+
+        seed: u64,
+    }
+
+    impl From<ForcedGf16TestCase> for TestCase {
+        fn from(case: ForcedGf16TestCase) -> Self {
+            TestCase {
+                data_shards: case.data_shards,
+                parity_shards: case.parity_shards,
+                shard_size: case.shard_size,
+                seed: case.seed,
+            }
+        }
+    }
+
+    fn encode_as(shards: &mut [Vec<u8>], data_shards: usize, gf16: bool) -> Result<()> {
+        if gf16 {
+            encode_gf16(shards, data_shards)
+        } else {
+            encode(shards, data_shards)
+        }
+    }
+
+    fn reconstruct_as(shards: &mut [Vec<u8>], data_shards: usize, gf16: bool) -> Result<()> {
+        if gf16 {
+            reconstruct_gf16(shards, data_shards)
+        } else {
+            reconstruct(shards, data_shards)
+        }
+    }
+
+    fn go_encode_as(shards: &mut [Vec<u8>], data_shards: usize, shard_size: usize, gf16: bool) {
+        if gf16 {
+            go_leopard::encode_gf16(shards, data_shards, shard_size).unwrap()
+        } else {
+            go_leopard::encode(shards, data_shards, shard_size).unwrap()
+        }
+    }
 
     /// Deterministic erasures of as many shards as can be lost: all the parity,
     /// the leading shards, the trailing data and shards spread evenly.
