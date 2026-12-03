@@ -2,7 +2,6 @@
 
 use std::marker::PhantomData;
 
-use bytes::{Buf, BufMut};
 use thiserror::Error;
 
 use field::Field;
@@ -940,27 +939,16 @@ fn fft_dit2<F: Field>(x: &mut [u8], y: &mut [u8], m: &F::Mul) {
     slice_xor(&*x, y);
 }
 
-fn slices_xor(output: &mut [&mut [u8]], input: impl Iterator<Item = impl Buf>) {
+fn slices_xor<'a>(output: &mut [&mut [u8]], input: impl Iterator<Item = &'a [u8]>) {
     output
         .iter_mut()
         .zip(input)
         .for_each(|(out, inp)| slice_xor(inp, out));
 }
 
-// the size of shards is always a multiple of 64
-fn slice_xor(mut input: impl Buf, mut output: &mut [u8]) {
-    // TODO: this unroll is inherited from go code, however it might not be needed
-    while output.remaining_mut() >= 32 && input.remaining() >= 32 {
-        let mut output_buf = &*output;
-        let v0 = output_buf.get_u64_le() ^ input.get_u64_le();
-        let v1 = output_buf.get_u64_le() ^ input.get_u64_le();
-        let v2 = output_buf.get_u64_le() ^ input.get_u64_le();
-        let v3 = output_buf.get_u64_le() ^ input.get_u64_le();
-
-        output.put_u64_le(v0);
-        output.put_u64_le(v1);
-        output.put_u64_le(v2);
-        output.put_u64_le(v3);
+fn slice_xor(input: &[u8], output: &mut [u8]) {
+    for (out, inp) in output.iter_mut().zip(input) {
+        *out ^= inp;
     }
 }
 
