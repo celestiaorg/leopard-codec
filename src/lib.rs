@@ -21,6 +21,8 @@ pub const CANTOR_BASIS: [u8; BITS] = [1, 214, 152, 146, 86, 200, 88, 230];
 mod gf16;
 /// lookup tables
 mod lut;
+#[cfg(target_arch = "x86_64")]
+mod x86;
 
 /// Internal kernels exposed for the benchmarks. Not a stable API.
 #[cfg(feature = "bench-internals")]
@@ -579,8 +581,13 @@ impl Field for Gf8 {
     }
 
     fn mul_add(x: &mut [u8], y: &[u8], m: &Self::Mul) {
-        for (x, y) in x.chunks_exact_mut(64).zip(y.chunks_exact(64)) {
-            let product = bitsliced_mul(y.try_into().unwrap(), m);
+        for (x, y) in x
+            .as_chunks_mut::<64>()
+            .0
+            .iter_mut()
+            .zip(y.as_chunks::<64>().0)
+        {
+            let product = bitsliced_mul(y, m);
             for (x, p) in x.iter_mut().zip(product) {
                 *x ^= p;
             }
@@ -588,15 +595,25 @@ impl Field for Gf8 {
     }
 
     fn mul(out: &mut [u8], input: &[u8], m: &Self::Mul) {
-        for (out, input) in out.chunks_exact_mut(64).zip(input.chunks_exact(64)) {
-            out.copy_from_slice(&bitsliced_mul(input.try_into().unwrap(), m));
+        for (out, input) in out
+            .as_chunks_mut::<64>()
+            .0
+            .iter_mut()
+            .zip(input.as_chunks::<64>().0)
+        {
+            out.copy_from_slice(&bitsliced_mul(input, m));
         }
     }
 
     // In one pass per 64 bytes, which is still vectorized.
     fn fft2(x: &mut [u8], y: &mut [u8], m: &Self::Mul) {
-        for (x, y) in x.chunks_exact_mut(64).zip(y.chunks_exact_mut(64)) {
-            let product = bitsliced_mul((&*y).try_into().unwrap(), m);
+        for (x, y) in x
+            .as_chunks_mut::<64>()
+            .0
+            .iter_mut()
+            .zip(y.as_chunks_mut::<64>().0.iter_mut())
+        {
+            let product = bitsliced_mul(y, m);
             for ((x, y), p) in x.iter_mut().zip(y).zip(product) {
                 *x ^= p;
                 *y ^= *x;
@@ -605,11 +622,16 @@ impl Field for Gf8 {
     }
 
     fn ifft2(x: &mut [u8], y: &mut [u8], m: &Self::Mul) {
-        for (x, y) in x.chunks_exact_mut(64).zip(y.chunks_exact_mut(64)) {
+        for (x, y) in x
+            .as_chunks_mut::<64>()
+            .0
+            .iter_mut()
+            .zip(y.as_chunks_mut::<64>().0.iter_mut())
+        {
             for (x, y) in x.iter().zip(y.iter_mut()) {
                 *y ^= x;
             }
-            let product = bitsliced_mul((&*y).try_into().unwrap(), m);
+            let product = bitsliced_mul(y, m);
             for (x, p) in x.iter_mut().zip(product) {
                 *x ^= p;
             }

@@ -47,41 +47,66 @@ impl Field for Gf16 {
         (a as u32 * b as u32 % MODULUS as u32) as u16
     }
 
-    type Mul = &'static [[u16; 256]; 2];
+    type Mul = &'static MulTables;
 
     /// Built on first use and kept, as the FFTs use the same multipliers for
     /// every call with the same amount of shards.
     fn prepare(log_m: u16) -> Self::Mul {
-        static CACHE: [OnceLock<Box<[[u16; 256]; 2]>>; ORDER] = [const { OnceLock::new() }; ORDER];
-        CACHE[log_m as usize].get_or_init(|| Box::new(byte_tables(log_m)))
+        static CACHE: [OnceLock<Box<MulTables>>; ORDER] = [const { OnceLock::new() }; ORDER];
+        CACHE[log_m as usize].get_or_init(|| Box::new(MulTables::new(log_m)))
     }
 
     fn mul_add(x: &mut [u8], y: &[u8], m: &Self::Mul) {
-        mul_with(x, y, m, |x, product| *x ^= product);
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: avx2 is available
+            return unsafe { crate::x86::gf16_mul::<true>(x, y, &m.shuffle) };
+        }
+        mul_with(x, y, &m.bytes, |x, product| *x ^= product);
     }
 
     fn mul(out: &mut [u8], input: &[u8], m: &Self::Mul) {
-        mul_with(out, input, m, |out, product| *out = product);
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: avx2 is available
+            return unsafe { crate::x86::gf16_mul::<false>(out, input, &m.shuffle) };
+        }
+        mul_with(out, input, &m.bytes, |out, product| *out = product);
     }
 
-    /// Bit-sliced: needs only the 16 products of the basis elements, cheaper than
-    /// building the byte tables for a single shard.
     fn mul_once(out: &mut [u8], input: &[u8], log_m: u16) {
-        let tables = &*TABLES;
-        let products: [[u8; 2]; BITS] =
-            array::from_fn(|bit| mul_log(&tables.log, &tables.exp, 1 << bit, log_m).to_le_bytes());
-        for (out, input) in out.chunks_exact_mut(64).zip(input.chunks_exact(64)) {
-            let (lo, hi) = out.split_at_mut(32);
-            lo.fill(0);
-            hi.fill(0);
-            for (half, products) in products.chunks_exact(8).enumerate() {
-                let input = &input[half * 32..][..32];
-                for (bit, &[p_lo, p_hi]) in products.iter().enumerate() {
-                    for ((lo, hi), &input) in lo.iter_mut().zip(hi.iter_mut()).zip(input) {
-                        let set = 0u8.wrapping_sub((input >> bit) & 1);
-                        *lo ^= p_lo & set;
-                        *hi ^= p_hi & set;
-                    }
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            let shuffle = shuffle_tables(&nibble_products(log_m));
+            // SAFETY: avx2 is available
+            return unsafe { crate::x86::gf16_mul::<false>(out, input, &shuffle) };
+        }
+        mul_bitsliced(out, input, log_m);
+    }
+}
+
+/// `out[] = input[] * exp(log_m)` bit-sliced: needs only the 16 products of the
+/// basis elements, cheaper than building the byte tables for a single shard.
+fn mul_bitsliced(out: &mut [u8], input: &[u8], log_m: u16) {
+    let tables = &*TABLES;
+    let products: [[u8; 2]; BITS] =
+        array::from_fn(|bit| mul_log(&tables.log, &tables.exp, 1 << bit, log_m).to_le_bytes());
+    for (out, input) in out
+        .as_chunks_mut::<64>()
+        .0
+        .iter_mut()
+        .zip(input.as_chunks::<64>().0)
+    {
+        let (lo, hi) = out.split_at_mut(32);
+        lo.fill(0);
+        hi.fill(0);
+        for (half, products) in products.as_chunks::<8>().0.iter().enumerate() {
+            let input = &input[half * 32..][..32];
+            for (bit, &[p_lo, p_hi]) in products.iter().enumerate() {
+                for ((lo, hi), &input) in lo.iter_mut().zip(hi.iter_mut()).zip(input) {
+                    let set = 0u8.wrapping_sub((input >> bit) & 1);
+                    *lo ^= p_lo & set;
+                    *hi ^= p_hi & set;
                 }
             }
         }
@@ -90,7 +115,12 @@ impl Field for Gf16 {
 
 /// Applies `op` to each byte of `out` and the matching byte of `input[] * t`.
 fn mul_with(out: &mut [u8], input: &[u8], t: &[[u16; 256]; 2], op: impl Fn(&mut u8, u8)) {
-    for (out, input) in out.chunks_exact_mut(64).zip(input.chunks_exact(64)) {
+    for (out, input) in out
+        .as_chunks_mut::<64>()
+        .0
+        .iter_mut()
+        .zip(input.as_chunks::<64>().0)
+    {
         let (in_lo, in_hi) = input.split_at(32);
         let mut products = [0u16; 32];
         for ((p, &lo), &hi) in products.iter_mut().zip(in_lo).zip(in_hi) {
@@ -107,11 +137,40 @@ fn mul_with(out: &mut [u8], input: &[u8], t: &[[u16; 256]; 2], op: impl Fn(&mut 
     }
 }
 
-/// `t[j][v]` is `(v << 8j) * exp(log_m)`. Multiplying by a constant is linear over
-/// GF(2), so a product is the xor of the products of the element's two bytes.
-fn byte_tables(log_m: u16) -> [[u16; 256]; 2] {
+/// The ways to multiply by one constant.
+pub(crate) struct MulTables {
+    /// `bytes[j][v]` is `(v << 8j) * exp(log_m)`.
+    bytes: [[u16; 256]; 2],
+    /// Low and high bytes of the nibble products, see [`shuffle_tables`].
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    shuffle: [[u8; 16]; 8],
+}
+
+impl MulTables {
+    fn new(log_m: u16) -> Self {
+        let nibbles = nibble_products(log_m);
+
+        // Multiplying by a constant is linear over GF(2), so a product is the xor
+        // of the products of the element's two bytes, or four nibbles.
+        let mut bytes = [[0u16; 256]; 2];
+        for (t, [lo, hi]) in bytes.iter_mut().zip([[0, 1], [2, 3]]) {
+            for (row, &hi) in t.as_chunks_mut::<16>().0.iter_mut().zip(&nibbles[hi]) {
+                for (entry, &lo) in row.iter_mut().zip(&nibbles[lo]) {
+                    *entry = lo ^ hi;
+                }
+            }
+        }
+
+        MulTables {
+            bytes,
+            shuffle: shuffle_tables(&nibbles),
+        }
+    }
+}
+
+/// `n[j][v]` is `(v << 4j) * exp(log_m)`.
+fn nibble_products(log_m: u16) -> [[u16; 16]; 4] {
     let tables = &*TABLES;
-    // products of the 4 nibbles of an element
     let mut nibbles = [[0u16; 16]; 4];
     for (j, n) in nibbles.iter_mut().enumerate() {
         for bit in 0..4 {
@@ -122,16 +181,12 @@ fn byte_tables(log_m: u16) -> [[u16; 256]; 2] {
             }
         }
     }
+    nibbles
+}
 
-    let mut t = [[0u16; 256]; 2];
-    for (t, [lo, hi]) in t.iter_mut().zip([[0, 1], [2, 3]]) {
-        for (row, &hi) in t.chunks_exact_mut(16).zip(&nibbles[hi]) {
-            for (entry, &lo) in row.iter_mut().zip(&nibbles[lo]) {
-                *entry = lo ^ hi;
-            }
-        }
-    }
-    t
+/// `t[2j]` and `t[2j + 1]` are the low and high bytes of `n[j]`, for byte shuffles.
+fn shuffle_tables(nibbles: &[[u16; 16]; 4]) -> [[u8; 16]; 8] {
+    array::from_fn(|i| array::from_fn(|v| nibbles[i / 2][v].to_le_bytes()[i % 2]))
 }
 
 struct Tables {
@@ -232,5 +287,41 @@ fn mul_log(log: &[u16], exp: &[u16], a: u16, log_b: u16) -> u16 {
         0
     } else {
         exp[add_mod(log[a as usize], log_b) as usize]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rand::{rngs::StdRng, RngCore, SeedableRng};
+
+    use super::*;
+
+    /// The kernels used on this machine against the scalar byte tables and bit slicing.
+    #[test]
+    fn kernels_match_scalar() {
+        let mut rng = StdRng::seed_from_u64(0);
+        let mut x = vec![0u8; 512];
+        let mut y = vec![0u8; 512];
+        for log_m in (0..MODULUS).step_by(97).chain([1, MODULUS - 1, MODULUS]) {
+            rng.fill_bytes(&mut x);
+            rng.fill_bytes(&mut y);
+            let m = Gf16::prepare(log_m);
+
+            let mut expected = x.clone();
+            mul_with(&mut expected, &y, &m.bytes, |x, p| *x ^= p);
+            let mut got = x.clone();
+            Gf16::mul_add(&mut got, &y, &m);
+            assert_eq!(got, expected, "mul_add {log_m}");
+
+            mul_with(&mut expected, &y, &m.bytes, |x, p| *x = p);
+            Gf16::mul(&mut got, &y, &m);
+            assert_eq!(got, expected, "mul {log_m}");
+            got.fill(0);
+            Gf16::mul_once(&mut got, &y, log_m);
+            assert_eq!(got, expected, "mul_once {log_m}");
+            got.fill(0);
+            mul_bitsliced(&mut got, &y, log_m);
+            assert_eq!(got, expected, "mul_bitsliced {log_m}");
+        }
     }
 }
