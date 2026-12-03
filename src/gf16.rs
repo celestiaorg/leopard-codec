@@ -67,6 +67,10 @@ impl Field for Gf16 {
             // SAFETY: avx2 is available
             return unsafe { crate::x86::gf16_mul::<true>(x, y, &m.shuffle) };
         }
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: neon is enabled on all aarch64 targets
+        return unsafe { crate::aarch64::gf16_mul::<true>(x, y, &m.shuffle) };
+        #[cfg(not(target_arch = "aarch64"))]
         mul_with(x, y, &m.bytes, |x, product| *x ^= product);
     }
 
@@ -81,8 +85,14 @@ impl Field for Gf16 {
             // SAFETY: avx2 is available
             return unsafe { crate::x86::gf16_butterfly::<true>(x, y, &m.shuffle) };
         }
-        Self::mul_add(x, y, m);
-        crate::slice_xor(x, y);
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: neon is enabled on all aarch64 targets
+        return unsafe { crate::aarch64::gf16_butterfly::<true>(x, y, &m.shuffle) };
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            Self::mul_add(x, y, m);
+            crate::slice_xor(x, y);
+        }
     }
 
     fn ifft2(x: &mut [u8], y: &mut [u8], m: &Self::Mul) {
@@ -96,8 +106,14 @@ impl Field for Gf16 {
             // SAFETY: avx2 is available
             return unsafe { crate::x86::gf16_butterfly::<false>(x, y, &m.shuffle) };
         }
-        crate::slice_xor(x, y);
-        Self::mul_add(x, y, m);
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: neon is enabled on all aarch64 targets
+        return unsafe { crate::aarch64::gf16_butterfly::<false>(x, y, &m.shuffle) };
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            crate::slice_xor(x, y);
+            Self::mul_add(x, y, m);
+        }
     }
 
     fn mul(out: &mut [u8], input: &[u8], m: &Self::Mul) {
@@ -111,6 +127,10 @@ impl Field for Gf16 {
             // SAFETY: avx2 is available
             return unsafe { crate::x86::gf16_mul::<false>(out, input, &m.shuffle) };
         }
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: neon is enabled on all aarch64 targets
+        return unsafe { crate::aarch64::gf16_mul::<false>(out, input, &m.shuffle) };
+        #[cfg(not(target_arch = "aarch64"))]
         mul_with(out, input, &m.bytes, |out, product| *out = product);
     }
 
@@ -127,12 +147,19 @@ impl Field for Gf16 {
             // SAFETY: avx2 is available
             return unsafe { crate::x86::gf16_mul::<false>(out, input, &shuffle) };
         }
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: neon is enabled on all aarch64 targets
+        return unsafe {
+            crate::aarch64::gf16_mul::<false>(out, input, &shuffle_tables(&nibble_products(log_m)))
+        };
+        #[cfg(not(target_arch = "aarch64"))]
         mul_bitsliced(out, input, log_m);
     }
 }
 
 /// `out[] = input[] * exp(log_m)` bit-sliced: needs only the 16 products of the
 /// basis elements, cheaper than building the byte tables for a single shard.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn mul_bitsliced(out: &mut [u8], input: &[u8], log_m: u16) {
     let tables = &*TABLES;
     let products: [[u8; 2]; BITS] =
@@ -160,6 +187,7 @@ fn mul_bitsliced(out: &mut [u8], input: &[u8], log_m: u16) {
 }
 
 /// Applies `op` to each byte of `out` and the matching byte of `input[] * t`.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn mul_with(out: &mut [u8], input: &[u8], t: &[[u16; 256]; 2], op: impl Fn(&mut u8, u8)) {
     for (out, input) in out
         .as_chunks_mut::<64>()
@@ -186,9 +214,13 @@ fn mul_with(out: &mut [u8], input: &[u8], t: &[[u16; 256]; 2], op: impl Fn(&mut 
 /// The ways to multiply by one constant.
 pub(crate) struct MulTables {
     /// `bytes[j][v]` is `(v << 8j) * exp(log_m)`.
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     bytes: [[u16; 256]; 2],
     /// Low and high bytes of the nibble products, see [`shuffle_tables`].
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_arch = "x86_64", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
     shuffle: [[u8; 16]; 8],
     /// Bit matrices, see [`bit_matrices`].
     #[cfg(target_arch = "x86_64")]

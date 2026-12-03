@@ -18,6 +18,8 @@ pub const POLYNOMIAL: usize = 0x11D;
 /// Basis used for generating the 8-bit field logarithm tables
 pub const CANTOR_BASIS: [u8; BITS] = [1, 214, 152, 146, 86, 200, 88, 230];
 
+#[cfg(target_arch = "aarch64")]
+mod aarch64;
 mod gf16;
 /// lookup tables
 mod lut;
@@ -615,16 +617,22 @@ impl Field for Gf8 {
             // SAFETY: avx2 is available
             return unsafe { x86::gf8_mul::<true>(x, y, &m.nibbles) };
         }
-        let products = basis_products(&m.nibbles);
-        for (x, y) in x
-            .as_chunks_mut::<64>()
-            .0
-            .iter_mut()
-            .zip(y.as_chunks::<64>().0)
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: neon is enabled on all aarch64 targets
+        return unsafe { aarch64::gf8_mul::<true>(x, y, &m.nibbles) };
+        #[cfg(not(target_arch = "aarch64"))]
         {
-            let product = bitsliced_mul(y, &products);
-            for (x, p) in x.iter_mut().zip(product) {
-                *x ^= p;
+            let products = basis_products(&m.nibbles);
+            for (x, y) in x
+                .as_chunks_mut::<64>()
+                .0
+                .iter_mut()
+                .zip(y.as_chunks::<64>().0)
+            {
+                let product = bitsliced_mul(y, &products);
+                for (x, p) in x.iter_mut().zip(product) {
+                    *x ^= p;
+                }
             }
         }
     }
@@ -640,14 +648,20 @@ impl Field for Gf8 {
             // SAFETY: avx2 is available
             return unsafe { x86::gf8_mul::<false>(out, input, &m.nibbles) };
         }
-        let products = basis_products(&m.nibbles);
-        for (out, input) in out
-            .as_chunks_mut::<64>()
-            .0
-            .iter_mut()
-            .zip(input.as_chunks::<64>().0)
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: neon is enabled on all aarch64 targets
+        return unsafe { aarch64::gf8_mul::<false>(out, input, &m.nibbles) };
+        #[cfg(not(target_arch = "aarch64"))]
         {
-            out.copy_from_slice(&bitsliced_mul(input, &products));
+            let products = basis_products(&m.nibbles);
+            for (out, input) in out
+                .as_chunks_mut::<64>()
+                .0
+                .iter_mut()
+                .zip(input.as_chunks::<64>().0)
+            {
+                out.copy_from_slice(&bitsliced_mul(input, &products));
+            }
         }
     }
 
@@ -663,17 +677,23 @@ impl Field for Gf8 {
             // SAFETY: avx2 is available
             return unsafe { x86::gf8_butterfly::<true>(x, y, &m.nibbles) };
         }
-        let products = basis_products(&m.nibbles);
-        for (x, y) in x
-            .as_chunks_mut::<64>()
-            .0
-            .iter_mut()
-            .zip(y.as_chunks_mut::<64>().0)
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: neon is enabled on all aarch64 targets
+        return unsafe { aarch64::gf8_butterfly::<true>(x, y, &m.nibbles) };
+        #[cfg(not(target_arch = "aarch64"))]
         {
-            let product = bitsliced_mul(y, &products);
-            for ((x, y), p) in x.iter_mut().zip(y).zip(product) {
-                *x ^= p;
-                *y ^= *x;
+            let products = basis_products(&m.nibbles);
+            for (x, y) in x
+                .as_chunks_mut::<64>()
+                .0
+                .iter_mut()
+                .zip(y.as_chunks_mut::<64>().0)
+            {
+                let product = bitsliced_mul(y, &products);
+                for ((x, y), p) in x.iter_mut().zip(y).zip(product) {
+                    *x ^= p;
+                    *y ^= *x;
+                }
             }
         }
     }
@@ -689,19 +709,25 @@ impl Field for Gf8 {
             // SAFETY: avx2 is available
             return unsafe { x86::gf8_butterfly::<false>(x, y, &m.nibbles) };
         }
-        let products = basis_products(&m.nibbles);
-        for (x, y) in x
-            .as_chunks_mut::<64>()
-            .0
-            .iter_mut()
-            .zip(y.as_chunks_mut::<64>().0)
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: neon is enabled on all aarch64 targets
+        return unsafe { aarch64::gf8_butterfly::<false>(x, y, &m.nibbles) };
+        #[cfg(not(target_arch = "aarch64"))]
         {
-            for (x, y) in x.iter().zip(y.iter_mut()) {
-                *y ^= x;
-            }
-            let product = bitsliced_mul(y, &products);
-            for (x, p) in x.iter_mut().zip(product) {
-                *x ^= p;
+            let products = basis_products(&m.nibbles);
+            for (x, y) in x
+                .as_chunks_mut::<64>()
+                .0
+                .iter_mut()
+                .zip(y.as_chunks_mut::<64>().0)
+            {
+                for (x, y) in x.iter().zip(y.iter_mut()) {
+                    *y ^= x;
+                }
+                let product = bitsliced_mul(y, &products);
+                for (x, p) in x.iter_mut().zip(product) {
+                    *x ^= p;
+                }
             }
         }
     }
@@ -733,12 +759,14 @@ impl Gf8Mul {
 }
 
 /// Products of the basis elements `1 << bit`, from the nibble products.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn basis_products(m: &[[u8; 16]; 2]) -> [u8; BITS] {
     std::array::from_fn(|bit| m[bit / 4][1 << (bit % 4)])
 }
 
 /// Multiplies 64 elements without lookups, so that it vectorizes.
 #[inline(always)]
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn bitsliced_mul(input: &[u8; 64], products: &[u8; BITS]) -> [u8; 64] {
     let mut out = [0u8; 64];
     for (bit, &product) in products.iter().enumerate() {
