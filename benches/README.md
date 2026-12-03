@@ -11,9 +11,11 @@ cargo bench --bench leopard
 # GF(2^8) / GF(2^16) multiplication and xor kernels
 cargo bench --features bench-internals --bench kernels
 
-# klauspost/reedsolomon (used by celestia-app through rsmt2d), same shapes and names
+# klauspost/reedsolomon (used by celestia-app through rsmt2d), the same shapes except reconstruct_one
 cd go-leopard/go && go test -run '^$' -bench . -benchmem ./bench
 ```
+
+Go names the benchmarks `Encode/512B/k=16` where the Rust ones are `encode/512B/leopard-codec/k=16`.
 
 A filter after `--` selects benchmarks, e.g. `cargo bench --bench leopard -- 'encode/512B'`. Add `--quick` for a fast, rough run.
 
@@ -32,19 +34,18 @@ cargo bench --bench leopard -- --baseline before
 | `encode/512B` | parity of one row of `k` shares |
 | `reconstruct/512B` | all `k` data shares of a row missing, only parity present (lumina's `Row::from_raw`) |
 | `reconstruct_one/512B` | a single data share missing, showing the per-call cost independent of the amount of erasures |
-| `eds/512B` | extending a `k x k` square to `2k x 2k`: `3k` encode calls, as in lumina's `ExtendedDataSquare::from_ods` |
+| `eds/512B` | extending a `k x k` square to `2k x 2k`: the `3k` encode calls of lumina's `ExtendedDataSquare::from_ods`, on a preallocated square (allocating the shares is not timed) |
 | `encode/64KiB`, `reconstruct/64KiB` | large shards, where the multiplication kernels dominate over per-call overhead |
 | `kernels` | single kernel calls over 512 B and 64 KiB buffers |
 
 Throughput counts only the original data bytes (`k * shard size`, `k * k * 512` for `eds`), the same as rsema1d. klauspost's and reed-solomon-simd's own benchmarks also count the parity bytes, so their reported throughput is about twice as high for the same speed.
 
-All benchmarks are single threaded. klauspost's leopard does not split work across goroutines.
+Caveats:
 
-reed-solomon-simd is used through its stateless `encode` / `decode` functions, so neither side reuses state between calls. The Go codec is created once outside the timed loop, as rsmt2d caches it.
+- All benchmarks are single threaded. klauspost's leopard does not split work across goroutines.
+- reed-solomon-simd is used through its stateless `encode` / `decode` functions, which allocate their output on every call; leopard-codec's encode writes into the same parity buffers each time.
+- The Go codec is created once outside the timed loop, as rsmt2d caches it. Up to 64 total shards (`k = 16`) its default inversion cache then skips recomputing the error locator for the repeated erasure pattern, which made `Reconstruct/512B/k=16` about 13% faster when measured. leopard-codec has no such cache.
+- The 16-bit field lookup tables are built lazily on first use; the warm-up excludes that one-time cost.
+- The `eds` benchmark at `k = 512` holds a 512 MiB square.
 
-The 16-bit field lookup tables are built lazily on first use and that one-time cost is excluded by the warm-up. The `eds` benchmark at `k = 512` holds about 640 MiB of shares.
-
-## Comparing with other implementations
-
-- **celestia-rs** has a fork of this crate with SIMD kernels (`crates/tier-1-protocol-types/leopard`). Its `encode` and `reconstruct` have the same signatures, so `benches/leopard.rs` runs against it by adding the crate as a path dev-dependency and replacing `leopard_codec::` with `leopard::`. Its `square/examples/eds_bench.rs` measures extension together with the data availability header.
-- **rsema1d** (lumina's `rsema1d` and celestia-app's `pkg/rsema1d`) uses reed-solomon-simd and klauspost's 16-bit leopard, which are already compared here. Only its shapes with as many parity as data rows apply: leopard-codec rejects more parity than data shards.
+rsema1d's (lumina and celestia-app) equal-parity shapes are covered by the reed-solomon-simd and Go columns.
