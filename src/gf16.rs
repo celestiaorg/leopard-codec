@@ -66,14 +66,18 @@ impl Field for Gf16 {
 /// Applies `op` to each byte of `out` and the matching byte of `input[] * t`.
 fn mul_with(out: &mut [u8], input: &[u8], t: &[[u16; 256]; 2], op: impl Fn(&mut u8, u8)) {
     for (out, input) in out.chunks_exact_mut(64).zip(input.chunks_exact(64)) {
-        let (out_lo, out_hi) = out.split_at_mut(32);
         let (in_lo, in_hi) = input.split_at(32);
+        let mut products = [0u16; 32];
+        for ((p, &lo), &hi) in products.iter_mut().zip(in_lo).zip(in_hi) {
+            *p = t[0][lo as usize] ^ t[1][hi as usize];
+        }
 
-        for i in 0..32 {
-            let (lo, hi) = (in_lo[i] as usize, in_hi[i] as usize);
-            let [lo, hi] = (t[0][lo] ^ t[1][hi]).to_le_bytes();
-            op(&mut out_lo[i], lo);
-            op(&mut out_hi[i], hi);
+        // apart from the lookups, so that this vectorizes
+        let (out_lo, out_hi) = out.split_at_mut(32);
+        for ((lo, hi), p) in out_lo.iter_mut().zip(out_hi).zip(products) {
+            let [p_lo, p_hi] = p.to_le_bytes();
+            op(lo, p_lo);
+            op(hi, p_hi);
         }
     }
 }
