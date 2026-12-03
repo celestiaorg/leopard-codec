@@ -1439,41 +1439,98 @@ mod tests {
             let mut rng = StdRng::seed_from_u64(0);
             let modulus: usize = F::MODULUS.into();
             let order = F::ORDER;
-            let truncations = [0, 1, 2, 3, 4, 5, 64, 127, 128, 129];
-            let truncations = truncations.into_iter().chain(order - 4..=order);
 
-            for mtrunc in truncations {
-                // only the first mtrunc elements are non-zero
-                let mut expected = vec![0; order];
-                for x in &mut expected[..mtrunc] {
-                    *x = rng.random_range(0..order);
-                }
-                let mut data: Vec<_> = expected
-                    .iter()
-                    .map(|&x| F::Elem::try_from(x).ok().unwrap())
-                    .collect();
+            // every power of two size, an odd number of layers ends with a single one
+            for m in (0..=order.ilog2()).map(|bits| 1usize << bits) {
+                let truncations = [0, 1, 2, 3, 4, 5, 64, 127, 128, 129].into_iter();
+                let truncations = truncations.chain(m.saturating_sub(4)..=m);
 
-                let mut dist = 1;
-                while dist < order {
-                    for start in (0..order).step_by(2 * dist) {
-                        for i in start..start + dist {
-                            let (a, b) = (expected[i], expected[i + dist]);
-                            expected[i] = (a + b) % modulus;
-                            expected[i + dist] = (a + modulus - b % modulus) % modulus;
-                        }
+                for mtrunc in truncations.filter(|&mtrunc| mtrunc <= m) {
+                    // only the first mtrunc elements are non-zero
+                    let mut expected = vec![0; m];
+                    for x in &mut expected[..mtrunc] {
+                        *x = rng.random_range(0..order);
                     }
-                    dist *= 2;
+                    let mut data: Vec<_> = expected
+                        .iter()
+                        .map(|&x| F::Elem::try_from(x).ok().unwrap())
+                        .collect();
+
+                    let mut dist = 1;
+                    while dist < m {
+                        for start in (0..m).step_by(2 * dist) {
+                            for i in start..start + dist {
+                                let (a, b) = (expected[i], expected[i + dist]);
+                                expected[i] = (a + b) % modulus;
+                                expected[i + dist] = (a + modulus - b % modulus) % modulus;
+                            }
+                        }
+                        dist *= 2;
+                    }
+
+                    fwht::<F>(&mut data, m, mtrunc);
+
+                    let data: Vec<usize> = data.into_iter().map(|x| x.into() % modulus).collect();
+                    assert!(data == expected, "fwht of {m} truncated to {mtrunc}");
                 }
-
-                fwht::<F>(&mut data, order, mtrunc);
-
-                let data: Vec<usize> = data.into_iter().map(|x| x.into() % modulus).collect();
-                assert!(data == expected, "fwht truncated to {mtrunc}");
             }
         }
 
         check::<Gf8>();
         check::<Gf16>();
+    }
+
+    /// The decoder evaluates the error locator on its n rows, folding log_walsh,
+    /// instead of on the whole field and truncating.
+    #[test]
+    fn error_locator_matches_full_order_evaluation() {
+        fn check<F: Field>(patterns: usize)
+        where
+            F::Elem: TryFrom<usize> + Into<usize>,
+        {
+            let mut rng = StdRng::seed_from_u64(0);
+            let modulus: usize = F::MODULUS.into();
+            let elem = |x: usize| F::Elem::try_from(x).ok().unwrap();
+
+            for n in (1..=F::ORDER.ilog2()).map(|bits| 1usize << bits) {
+                for _ in 0..patterns {
+                    let mtrunc = rng.random_range(1..=n);
+                    let mut err_locs = vec![elem(0); n];
+                    for err_loc in &mut err_locs[..mtrunc] {
+                        *err_loc = elem(rng.random_range(0..2));
+                    }
+
+                    let mut expected = err_locs.clone();
+                    expected.resize(F::ORDER, elem(0));
+                    fwht::<F>(&mut expected, F::ORDER, mtrunc);
+                    for (err, &log_walsh) in expected.iter_mut().zip(F::log_walsh()) {
+                        *err = F::mul_mod(*err, log_walsh);
+                    }
+                    fwht::<F>(&mut expected, F::ORDER, F::ORDER);
+
+                    eval_error_locator::<F>(&mut err_locs, mtrunc);
+
+                    let reduce = |x: &F::Elem| (*x).into() % modulus;
+                    assert!(
+                        err_locs
+                            .iter()
+                            .map(reduce)
+                            .eq(expected[..n].iter().map(reduce)),
+                        "n={n} mtrunc={mtrunc}"
+                    );
+                }
+            }
+        }
+
+        check::<Gf8>(100);
+        check::<Gf16>(4);
+    }
+
+    /// Logarithms are reduced only partially, so the MODULUS can stand for 0.
+    #[test]
+    fn prepare_modulus_is_prepare_zero() {
+        assert_eq!(Gf8::prepare(0), Gf8::prepare(<Gf8 as Field>::MODULUS));
+        assert!(Gf16::prepare(0) == Gf16::prepare(<Gf16 as Field>::MODULUS));
     }
 
     /// Hashes of the encoded shards for fixed inputs, to notice a change
