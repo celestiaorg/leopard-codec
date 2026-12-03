@@ -139,11 +139,6 @@ fn encode_inner<F: Field>(shards: &mut [&mut [u8]], data_shards: usize, shard_si
 
     let skew_lut = &F::fft_skew()[m - 1..];
 
-    // copy the input to the work table
-    for (shard, work) in shards[data_shards..].iter().zip(work.iter_mut()) {
-        work.copy_from_slice(shard);
-    }
-
     ifft_dit_encoder::<F>(
         &shards[..data_shards],
         mtrunc,
