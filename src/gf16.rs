@@ -55,13 +55,23 @@ impl Field for Gf16 {
 
     fn prepare(log_m: u16) -> Self::Mul {
         let tables = &*TABLES;
-        let mut m = [[0u16; 256]; 2];
-        for (j, table) in m.iter_mut().enumerate() {
-            for bit in 0..8 {
-                let product = mul_log(&tables.log, &tables.exp, 1 << (8 * j + bit), log_m);
+        // products of the 4 nibbles of an element
+        let mut nibbles = [[0u16; 16]; 4];
+        for (j, n) in nibbles.iter_mut().enumerate() {
+            for bit in 0..4 {
+                let product = mul_log(&tables.log, &tables.exp, 1 << (4 * j + bit), log_m);
                 let low = 1 << bit;
                 for v in low..2 * low {
-                    table[v] = table[v - low] ^ product;
+                    n[v] = n[v - low] ^ product;
+                }
+            }
+        }
+
+        let mut m = [[0u16; 256]; 2];
+        for (table, [lo_nib, hi_nib]) in m.iter_mut().zip([[0, 1], [2, 3]]) {
+            for (row, &hi) in table.chunks_exact_mut(16).zip(&nibbles[hi_nib]) {
+                for (entry, &lo) in row.iter_mut().zip(&nibbles[lo_nib]) {
+                    *entry = lo ^ hi;
                 }
             }
         }
