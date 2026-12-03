@@ -49,53 +49,32 @@ impl Field for Gf16 {
         (a as u32 * b as u32 % MODULUS as u32) as u16
     }
 
-    /// `m[j][v]` is `(v << 8j) * exp(log_m)`. Multiplying by a constant is linear over
-    /// GF(2), so a product is the xor of the products of the element's two bytes.
-    type Mul = [[u16; 256]; 2];
+    /// Products of the basis elements `1 << bit`, as low and high bytes: multiplying
+    /// by a constant is linear over GF(2), so a product is the xor of the products of
+    /// the set bits.
+    type Mul = [[u8; 2]; BITS];
 
     fn prepare(log_m: u16) -> Self::Mul {
         let tables = &*TABLES;
-        let mut m = [[0u16; 256]; 2];
-        for (j, table) in m.iter_mut().enumerate() {
-            for bit in 0..8 {
-                let product = mul_log(&tables.log, &tables.exp, 1 << (8 * j + bit), log_m);
-                let low = 1 << bit;
-                for v in low..2 * low {
-                    table[v] = table[v - low] ^ product;
+        array::from_fn(|bit| mul_log(&tables.log, &tables.exp, 1 << bit, log_m).to_le_bytes())
+    }
+
+    /// Without lookups, so that it vectorizes.
+    #[inline(always)]
+    fn mul64(input: &[u8; 64], m: &Self::Mul) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        let (out_lo, out_hi) = out.split_at_mut(32);
+        // the low bytes of the elements hold bits 0-7, the high bytes bits 8-15
+        for (input, products) in input.chunks_exact(32).zip(m.chunks_exact(8)) {
+            for (bit, &[p_lo, p_hi]) in products.iter().enumerate() {
+                for ((lo, hi), &input) in out_lo.iter_mut().zip(out_hi.iter_mut()).zip(input) {
+                    let set = 0u8.wrapping_sub((input >> bit) & 1);
+                    *lo ^= p_lo & set;
+                    *hi ^= p_hi & set;
                 }
             }
         }
-        m
-    }
-
-    fn mul_add(x: &mut [u8], y: &[u8], m: &Self::Mul) {
-        mul_with(x, y, m, |x, product| *x ^= product);
-    }
-
-    fn mul(out: &mut [u8], input: &[u8], m: &Self::Mul) {
-        mul_with(out, input, m, |out, product| *out = product);
-    }
-}
-
-/// Applies `op` to each byte of `out` and the matching byte of the products of
-/// `input[]` looked up in `t`.
-fn mul_with(out: &mut [u8], input: &[u8], t: &[[u16; 256]; 2], op: impl Fn(&mut u8, u8)) {
-    debug_assert!(out.len() == input.len() && out.len() % 64 == 0);
-    for (out, input) in out.chunks_exact_mut(64).zip(input.chunks_exact(64)) {
-        let (in_lo, in_hi) = input.split_at(32);
-        let mut products = [0u16; 32];
-        for ((p, &lo), &hi) in products.iter_mut().zip(in_lo).zip(in_hi) {
-            *p = t[0][lo as usize] ^ t[1][hi as usize];
-        }
-
-        // Split the products into bytes in a separate pass: without the table lookups
-        // this loop vectorizes.
-        let (out_lo, out_hi) = out.split_at_mut(32);
-        for ((lo, hi), p) in out_lo.iter_mut().zip(out_hi).zip(products) {
-            let [p_lo, p_hi] = p.to_le_bytes();
-            op(lo, p_lo);
-            op(hi, p_hi);
-        }
+        out
     }
 }
 
@@ -290,6 +269,30 @@ mod tests {
             for (&a, &product) in acc.iter().zip(&expected) {
                 assert_eq!(a, 0x3C ^ product, "log_m={log_m}");
             }
+        }
+    }
+
+    /// `mul64` against `mul_log` for every multiplier, `MODULUS` included.
+    #[test]
+    fn mul64_matches_mul_log_for_every_multiplier() {
+        let mut rng = StdRng::seed_from_u64(11);
+        let mut elems = [0u16; 32];
+        for log_m in 0..=MODULUS {
+            rng.fill(&mut elems[..]);
+            elems[0] = 0;
+            elems[1] = u16::MAX;
+            elems[2] = 1 << (log_m % 16);
+
+            let mut input = [0u8; 64];
+            let mut expected = [0u8; 64];
+            for (i, &elem) in elems.iter().enumerate() {
+                [input[i], input[32 + i]] = elem.to_le_bytes();
+                let product = mul_log(&TABLES.log, &TABLES.exp, elem, log_m);
+                [expected[i], expected[32 + i]] = product.to_le_bytes();
+            }
+
+            let product = Gf16::mul64(&input, &Gf16::prepare(log_m));
+            assert_eq!(product, expected, "log_m={log_m}");
         }
     }
 

@@ -26,6 +26,18 @@ with `WithLeopardGF(true)`.
 - [x] Encoding parity shards using 16-bit leopard algorithm
 - [x] Reconstructing shards using 16-bit leopard algorithm
 
+## Performance
+
+The field multiplications are written without table lookups so that the compiler
+vectorizes them, which makes the speed depend on the vector instructions enabled at
+compile time:
+
+- x86_64: the default target has only SSE2. With AVX2 (`-C target-cpu=x86-64-v3`, or
+  `-C target-cpu=native` for the build machine), encoding and reconstructing with the
+  16-bit field took less than half the time in the benchmarks.
+- wasm32: enable SIMD with `-C target-feature=+simd128`. Without it the
+  multiplications are scalar and more than 10 times slower.
+
 ## Testing
 
 The tests compare the results with the ones of `klauspost/reedsolomon`, so Go is needed to run them.
