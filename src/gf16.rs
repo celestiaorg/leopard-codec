@@ -17,7 +17,8 @@ static TABLES: LazyLock<Tables> = LazyLock::new(Tables::new);
 
 /// 16-bit field. Each 64 bytes of a shard hold 32 elements, with the low bytes
 /// of the elements in the first half and the high bytes in the second half.
-pub(crate) struct Gf16;
+#[derive(Debug, Clone, Copy)]
+pub struct Gf16;
 
 impl Field for Gf16 {
     type Elem = u16;

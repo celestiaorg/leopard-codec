@@ -1,9 +1,12 @@
 #![doc = include_str!("../README.md")]
 
+use std::marker::PhantomData;
+
 use bytes::{Buf, BufMut};
 use thiserror::Error;
 
-use gf16::Gf16;
+use field::Field;
+pub use gf16::Gf16;
 
 /// Number of bits per element of the 8-bit field
 pub const BITS: usize = 8;
@@ -55,6 +58,10 @@ pub enum LeopardError {
     /// To few shards to reconstruct data.
     #[error("Too few shards ({0}) to reconstruct data, at least {1} needed")]
     TooFewShards(usize, usize),
+
+    /// The amount of shards differs from the one [`Leopard`] was created for.
+    #[error("Got {0} shards, expected {1}")]
+    ShardNumberMismatch(usize, usize),
 }
 
 /// A result type with [`LeopardError`].
@@ -67,48 +74,140 @@ pub type Result<T, E = LeopardError> = std::result::Result<T, E>;
 ///
 /// Up to 256 total shards are encoded with the 8-bit leopard algorithm,
 /// more than that with the 16-bit one, the same way as `klauspost/reedsolomon` does
-/// with the `WithLeopardGF(true)` option.
+/// with the `WithLeopardGF(true)` option. Use [`Leopard`] to pick the field.
 ///
 /// # Errors
 ///
 /// If the amounts of data and parity shards are invalid or unsupported,
 /// or shards were of incorrect or different lengths.
 pub fn encode(shards: &mut [impl AsMut<[u8]>], data_shards: usize) -> Result<()> {
-    let gf16 = shards.len() > ORDER;
-    encode_with(shards, data_shards, gf16)
-}
-
-/// Encode parity data into given shards, always using the 16-bit leopard algorithm.
-///
-/// Same as [`encode`], but compatible with `klauspost/reedsolomon` created
-/// with the `WithLeopardGF16(true)` option. For up to 256 total shards the result
-/// differs from the one of [`encode`].
-///
-/// # Errors
-///
-/// If the amounts of data and parity shards are invalid or unsupported,
-/// or shards were of incorrect or different lengths.
-pub fn encode_gf16(shards: &mut [impl AsMut<[u8]>], data_shards: usize) -> Result<()> {
-    encode_with(shards, data_shards, true)
-}
-
-fn encode_with(shards: &mut [impl AsMut<[u8]>], data_shards: usize, gf16: bool) -> Result<()> {
-    check_params(shards.len(), data_shards, gf16)?;
-
-    let mut shards: Vec<&mut [u8]> = shards.iter_mut().map(|shard| shard.as_mut()).collect();
-    let shard_size = check_shards(&shards, false)?;
-
-    if shard_size % 64 != 0 {
-        return Err(LeopardError::InvalidShardSize(shard_size));
-    }
-
-    if gf16 {
-        encode_inner::<Gf16>(&mut shards, data_shards, shard_size);
+    if shards.len() > ORDER {
+        Leopard::<Gf16>::with_total(shards.len(), data_shards)?.encode(shards)
     } else {
-        encode_inner::<Gf8>(&mut shards, data_shards, shard_size);
+        Leopard::<Gf8>::with_total(shards.len(), data_shards)?.encode(shards)
+    }
+}
+
+/// Leopard codec for a fixed amount of data and parity shards, over the field `F`:
+/// [`Gf8`] or [`Gf16`].
+///
+/// Shards can only be reconstructed with the field they were encoded with, and
+/// nothing in them tells which one it was, so the same codec should do both.
+/// `Leopard<Gf16>` is compatible with `klauspost/reedsolomon` created with the
+/// `WithLeopardGF16(true)` option, and for up to 256 total shards differs from
+/// [`encode`] and [`reconstruct`], which use the 8-bit field then.
+///
+/// ```
+/// use leopard_codec::{Gf16, Leopard};
+///
+/// let codec = Leopard::<Gf16>::new(2, 2)?;
+/// let mut shards = vec![vec![1u8; 64], vec![2; 64], vec![0; 64], vec![0; 64]];
+/// codec.encode(&mut shards)?;
+/// let encoded = shards.clone();
+///
+/// shards[0].clear();
+/// shards[3].clear();
+/// codec.reconstruct(&mut shards)?;
+/// assert_eq!(shards, encoded);
+/// # Ok::<(), leopard_codec::LeopardError>(())
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub struct Leopard<F> {
+    data_shards: usize,
+    parity_shards: usize,
+    field: PhantomData<F>,
+}
+
+impl<F: Field> Leopard<F> {
+    /// Creates a codec for the given amounts of data and parity shards.
+    ///
+    /// # Errors
+    ///
+    /// If the amounts of data and parity shards are invalid or unsupported by the field.
+    pub fn new(data_shards: usize, parity_shards: usize) -> Result<Self> {
+        Self::with_total(data_shards.saturating_add(parity_shards), data_shards)
     }
 
-    Ok(())
+    fn with_total(total_shards: usize, data_shards: usize) -> Result<Self> {
+        check_params(total_shards, data_shards, F::ORDER)?;
+        Ok(Self {
+            data_shards,
+            parity_shards: total_shards - data_shards,
+            field: PhantomData,
+        })
+    }
+
+    /// Encode parity data into given shards.
+    ///
+    /// The first `data_shards` shards will be the treated as data shards
+    /// and the rest as parity shards.
+    ///
+    /// # Errors
+    ///
+    /// If the amount of shards differs from the one of the codec,
+    /// or shards were of incorrect or different lengths.
+    pub fn encode(&self, shards: &mut [impl AsMut<[u8]>]) -> Result<()> {
+        self.check_shard_number(shards.len())?;
+
+        let mut shards: Vec<&mut [u8]> = shards.iter_mut().map(|shard| shard.as_mut()).collect();
+        let shard_size = check_shards(&shards, false)?;
+
+        if shard_size % 64 != 0 {
+            return Err(LeopardError::InvalidShardSize(shard_size));
+        }
+
+        encode_inner::<F>(&mut shards, self.data_shards, shard_size);
+
+        Ok(())
+    }
+
+    /// Reconstructs original shards from the provided slice, encoded with
+    /// the same field.
+    ///
+    /// Same as [`reconstruct`] otherwise.
+    ///
+    /// # Errors
+    ///
+    /// If the amount of shards differs from the one of the codec,
+    /// too few shards are present to reconstruct original data,
+    /// or shards were of incorrect or different lengths.
+    pub fn reconstruct(&self, shards: &mut [impl AsMut<Vec<u8>>]) -> Result<()> {
+        self.check_shard_number(shards.len())?;
+        let data_shards = self.data_shards;
+
+        let mut shards: Vec<_> = shards.iter_mut().map(|shard| shard.as_mut()).collect();
+        let shard_size = check_shards(&shards, true)?;
+
+        let present_shards = shards.iter().filter(|shard| !shard.is_empty()).count();
+        if present_shards == shards.len() {
+            // all shards present, nothing to do
+            return Ok(());
+        }
+
+        // Check if we have enough to reconstruct.
+        if present_shards < data_shards {
+            return Err(LeopardError::TooFewShards(present_shards, data_shards));
+        }
+
+        if shard_size % 64 != 0 {
+            return Err(LeopardError::InvalidShardSize(shard_size));
+        }
+
+        reconstruct_inner::<F>(&mut shards, data_shards, shard_size);
+
+        Ok(())
+    }
+
+    fn check_shard_number(&self, shard_number: usize) -> Result<()> {
+        let total_shards = self.data_shards + self.parity_shards;
+        if shard_number != total_shards {
+            return Err(LeopardError::ShardNumberMismatch(
+                shard_number,
+                total_shards,
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn encode_inner<F: Field>(shards: &mut [&mut [u8]], data_shards: usize, shard_size: usize) {
@@ -174,7 +273,7 @@ fn encode_inner<F: Field>(shards: &mut [&mut [u8]], data_shards: usize, shard_si
 }
 
 /// Validates shards amounts.
-fn check_params(total_shards: usize, data_shards: usize, gf16: bool) -> Result<()> {
+fn check_params(total_shards: usize, data_shards: usize, order: usize) -> Result<()> {
     if total_shards > gf16::ORDER {
         return Err(LeopardError::MaxShardNumberExceeded(total_shards));
     }
@@ -182,7 +281,6 @@ fn check_params(total_shards: usize, data_shards: usize, gf16: bool) -> Result<(
         return Err(LeopardError::InvalidDataShards(data_shards, total_shards));
     }
     let parity_shards = total_shards - data_shards;
-    let order = if gf16 { gf16::ORDER } else { ORDER };
     if is_encode_buf_overflow(data_shards, parity_shards, order) {
         return Err(LeopardError::UnsupportedShardsAmounts(
             data_shards,
@@ -221,56 +319,11 @@ fn is_encode_buf_overflow(data_shards: usize, parity_shards: usize, order: usize
 /// too few shards are present to reconstruct original data,
 /// or shards were of incorrect or different lengths.
 pub fn reconstruct(shards: &mut [impl AsMut<Vec<u8>>], data_shards: usize) -> Result<()> {
-    let gf16 = shards.len() > ORDER;
-    reconstruct_with(shards, data_shards, gf16)
-}
-
-/// Reconstructs original shards from the provided slice, always using the 16-bit
-/// leopard algorithm.
-///
-/// Same as [`reconstruct`], but for the shards encoded with [`encode_gf16`].
-///
-/// # Errors
-///
-/// If the amounts of data and parity shards are invalid or unsupported,
-/// too few shards are present to reconstruct original data,
-/// or shards were of incorrect or different lengths.
-pub fn reconstruct_gf16(shards: &mut [impl AsMut<Vec<u8>>], data_shards: usize) -> Result<()> {
-    reconstruct_with(shards, data_shards, true)
-}
-
-fn reconstruct_with(
-    shards: &mut [impl AsMut<Vec<u8>>],
-    data_shards: usize,
-    gf16: bool,
-) -> Result<()> {
-    check_params(shards.len(), data_shards, gf16)?;
-
-    let mut shards: Vec<_> = shards.iter_mut().map(|shard| shard.as_mut()).collect();
-    let shard_size = check_shards(&shards, true)?;
-
-    let present_shards = shards.iter().filter(|shard| !shard.is_empty()).count();
-    if present_shards == shards.len() {
-        // all shards present, nothing to do
-        return Ok(());
-    }
-
-    // Check if we have enough to reconstruct.
-    if present_shards < data_shards {
-        return Err(LeopardError::TooFewShards(present_shards, data_shards));
-    }
-
-    if shard_size % 64 != 0 {
-        return Err(LeopardError::InvalidShardSize(shard_size));
-    }
-
-    if gf16 {
-        reconstruct_inner::<Gf16>(&mut shards, data_shards, shard_size);
+    if shards.len() > ORDER {
+        Leopard::<Gf16>::with_total(shards.len(), data_shards)?.reconstruct(shards)
     } else {
-        reconstruct_inner::<Gf8>(&mut shards, data_shards, shard_size);
+        Leopard::<Gf8>::with_total(shards.len(), data_shards)?.reconstruct(shards)
     }
-
-    Ok(())
 }
 
 fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, shard_size: usize) {
@@ -474,36 +527,40 @@ fn mul_log(a: u8, log_b: u8) -> u8 {
     }
 }
 
-/// The parts of the leopard algorithm which depend on the finite field.
-trait Field {
-    /// Field element, logarithms of the elements are of the same type.
-    type Elem: Copy + PartialEq + Default + From<u8> + 'static;
+// `pub` in a private module: a bound of the public API that users can't implement.
+mod field {
+    /// The parts of the leopard algorithm which depend on the finite field.
+    pub trait Field {
+        /// Field element, logarithms of the elements are of the same type.
+        type Elem: Copy + PartialEq + Default + From<u8> + 'static;
 
-    /// Number of elements in the field.
-    const ORDER: usize;
-    /// Modulus for the operations on logarithms.
-    const MODULUS: Self::Elem;
+        /// Number of elements in the field.
+        const ORDER: usize;
+        /// Modulus for the operations on logarithms.
+        const MODULUS: Self::Elem;
 
-    /// `ORDER - 1` elements.
-    fn fft_skew() -> &'static [Self::Elem];
-    /// `ORDER` elements.
-    fn log_walsh() -> &'static [Self::Elem];
+        /// `ORDER - 1` elements.
+        fn fft_skew() -> &'static [Self::Elem];
+        /// `ORDER` elements.
+        fn log_walsh() -> &'static [Self::Elem];
 
-    /// z = x + y (mod MODULUS), can return MODULUS
-    fn add_mod(a: Self::Elem, b: Self::Elem) -> Self::Elem;
-    /// z = x - y (mod MODULUS), can return MODULUS
-    fn sub_mod(a: Self::Elem, b: Self::Elem) -> Self::Elem;
-    /// z = x * y (mod MODULUS)
-    fn mul_mod(a: Self::Elem, b: Self::Elem) -> Self::Elem;
+        /// z = x + y (mod MODULUS), can return MODULUS
+        fn add_mod(a: Self::Elem, b: Self::Elem) -> Self::Elem;
+        /// z = x - y (mod MODULUS), can return MODULUS
+        fn sub_mod(a: Self::Elem, b: Self::Elem) -> Self::Elem;
+        /// z = x * y (mod MODULUS)
+        fn mul_mod(a: Self::Elem, b: Self::Elem) -> Self::Elem;
 
-    /// x[] ^= y[] * exp(log_m)
-    fn mul_add(x: &mut [u8], y: &[u8], log_m: Self::Elem);
-    /// out[] = input[] * exp(log_m)
-    fn mul(out: &mut [u8], input: &[u8], log_m: Self::Elem);
+        /// x[] ^= y[] * exp(log_m)
+        fn mul_add(x: &mut [u8], y: &[u8], log_m: Self::Elem);
+        /// out[] = input[] * exp(log_m)
+        fn mul(out: &mut [u8], input: &[u8], log_m: Self::Elem);
+    }
 }
 
 /// 8-bit field, each byte of a shard is an element.
-struct Gf8;
+#[derive(Debug, Clone, Copy)]
+pub struct Gf8;
 
 impl Field for Gf8 {
     type Elem = u8;
@@ -1096,7 +1153,8 @@ mod tests {
             let total_shards = data_shards + parity_shards;
             let mut encoded = random_shards(&mut rng, total_shards, shard_size);
             let mut expected = encoded.clone();
-            encode_gf16(&mut encoded, data_shards).unwrap();
+            let codec = Leopard::<Gf16>::new(data_shards, parity_shards).unwrap();
+            codec.encode(&mut encoded).unwrap();
             go_leopard::encode_gf16(&mut expected, data_shards, shard_size).unwrap();
             assert!(encoded == expected, "{data_shards} {parity_shards}");
 
@@ -1105,7 +1163,7 @@ mod tests {
                 for &idx in &missing {
                     shards[idx] = vec![];
                 }
-                reconstruct_gf16(&mut shards, data_shards).unwrap();
+                codec.reconstruct(&mut shards).unwrap();
                 assert!(shards == encoded, "{data_shards} {parity_shards}");
             }
         }
@@ -1227,7 +1285,10 @@ mod tests {
             let mut shards = original.clone();
             reconstruct(&mut shards, 4).unwrap();
             assert!(shards == original);
-            reconstruct_gf16(&mut shards, 4).unwrap();
+            Leopard::<Gf16>::new(4, 4)
+                .unwrap()
+                .reconstruct(&mut shards)
+                .unwrap();
             assert!(shards == original);
         }
     }
@@ -1434,15 +1495,36 @@ mod tests {
             "{res:?}"
         );
         // too many for the 8-bit field only
-        encode_gf16(&mut shards(256, 64), 200).unwrap();
-        reconstruct_gf16(&mut with_missing(shards(256, 64), 1), 200).unwrap();
-        let res = encode_gf16(&mut shards(65535, 64), 40000);
+        let res = Leopard::<Gf8>::new(200, 56);
+        assert!(
+            matches!(res, Err(UnsupportedShardsAmounts(200, 56))),
+            "{res:?}"
+        );
+        let codec = Leopard::<Gf16>::new(200, 56).unwrap();
+        codec.encode(&mut shards(256, 64)).unwrap();
+        codec
+            .reconstruct(&mut with_missing(shards(256, 64), 1))
+            .unwrap();
+        let res = Leopard::<Gf16>::new(40000, 25535);
         assert!(
             matches!(res, Err(UnsupportedShardsAmounts(40000, 25535))),
             "{res:?}"
         );
-        let res = reconstruct_gf16(&mut with_missing(shards(4, 64), 3), 2);
+        let res = Leopard::<Gf16>::new(65536, 1);
+        assert!(matches!(res, Err(MaxShardNumberExceeded(65537))), "{res:?}");
+        for (data, parity) in [(0, 4), (4, 0), (usize::MAX, 1)] {
+            let res = Leopard::<Gf16>::new(data, parity);
+            assert!(res.is_err(), "{data} {parity} {res:?}");
+        }
+        let res = Leopard::<Gf16>::new(2, 2)
+            .unwrap()
+            .reconstruct(&mut with_missing(shards(4, 64), 3));
         assert!(matches!(res, Err(TooFewShards(1, 2))), "{res:?}");
+        let codec = Leopard::<Gf8>::new(2, 2).unwrap();
+        let res = codec.encode(&mut shards(5, 64));
+        assert!(matches!(res, Err(ShardNumberMismatch(5, 4))), "{res:?}");
+        let res = codec.reconstruct(&mut with_missing(shards(3, 64), 1));
+        assert!(matches!(res, Err(ShardNumberMismatch(3, 4))), "{res:?}");
 
         let res = encode(&mut shards(4, 0), 2);
         assert!(matches!(res, Err(EmptyShards)), "{res:?}");
@@ -1488,6 +1570,7 @@ mod tests {
                 TooFewShards(1, 2),
                 "Too few shards (1) to reconstruct data, at least 2 needed",
             ),
+            (ShardNumberMismatch(5, 4), "Got 5 shards, expected 4"),
         ];
         for (error, message) in messages {
             assert_eq!(error.to_string(), message);
@@ -1705,7 +1788,7 @@ mod tests {
 
     fn encode_as(shards: &mut [Vec<u8>], data_shards: usize, gf16: bool) -> Result<()> {
         if gf16 {
-            encode_gf16(shards, data_shards)
+            Leopard::<Gf16>::new(data_shards, shards.len() - data_shards)?.encode(shards)
         } else {
             encode(shards, data_shards)
         }
@@ -1713,7 +1796,7 @@ mod tests {
 
     fn reconstruct_as(shards: &mut [Vec<u8>], data_shards: usize, gf16: bool) -> Result<()> {
         if gf16 {
-            reconstruct_gf16(shards, data_shards)
+            Leopard::<Gf16>::new(data_shards, shards.len() - data_shards)?.reconstruct(shards)
         } else {
             reconstruct(shards, data_shards)
         }
