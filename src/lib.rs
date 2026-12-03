@@ -523,6 +523,18 @@ trait Field {
     fn mul_once(out: &mut [u8], input: &[u8], log_m: Self::Elem) {
         Self::mul(out, input, &Self::prepare(log_m));
     }
+
+    /// FFT butterfly: x[] ^= y[] * m, then y[] ^= x[]
+    fn fft2(x: &mut [u8], y: &mut [u8], m: &Self::Mul) {
+        Self::mul_add(x, y, m);
+        slice_xor(x, y);
+    }
+
+    /// IFFT butterfly: y[] ^= x[], then x[] ^= y[] * m
+    fn ifft2(x: &mut [u8], y: &mut [u8], m: &Self::Mul) {
+        slice_xor(x, y);
+        Self::mul_add(x, y, m);
+    }
 }
 
 /// The multiplier of a butterfly, `None` if it is exp(MODULUS), which means only xor.
@@ -578,6 +590,29 @@ impl Field for Gf8 {
     fn mul(out: &mut [u8], input: &[u8], m: &Self::Mul) {
         for (out, input) in out.chunks_exact_mut(64).zip(input.chunks_exact(64)) {
             out.copy_from_slice(&bitsliced_mul(input.try_into().unwrap(), m));
+        }
+    }
+
+    // In one pass per 64 bytes, which is still vectorized.
+    fn fft2(x: &mut [u8], y: &mut [u8], m: &Self::Mul) {
+        for (x, y) in x.chunks_exact_mut(64).zip(y.chunks_exact_mut(64)) {
+            let product = bitsliced_mul((&*y).try_into().unwrap(), m);
+            for ((x, y), p) in x.iter_mut().zip(y).zip(product) {
+                *x ^= p;
+                *y ^= *x;
+            }
+        }
+    }
+
+    fn ifft2(x: &mut [u8], y: &mut [u8], m: &Self::Mul) {
+        for (x, y) in x.chunks_exact_mut(64).zip(y.chunks_exact_mut(64)) {
+            for (x, y) in x.iter().zip(y.iter_mut()) {
+                *y ^= x;
+            }
+            let product = bitsliced_mul((&*y).try_into().unwrap(), m);
+            for (x, p) in x.iter_mut().zip(product) {
+                *x ^= p;
+            }
         }
     }
 }
@@ -830,8 +865,7 @@ fn ifft_dit4<F: Field>(
 }
 
 fn ifft_dit2<F: Field>(x: &mut [u8], y: &mut [u8], m: &F::Mul) {
-    slice_xor(&*x, y);
-    F::mul_add(x, y, m);
+    F::ifft2(x, y, m);
 }
 
 // In-place FFT for encoder and decoder
@@ -939,8 +973,7 @@ fn fft_dit2<F: Field>(x: &mut [u8], y: &mut [u8], m: &F::Mul) {
         return;
     }
 
-    F::mul_add(x, y, m);
-    slice_xor(&*x, y);
+    F::fft2(x, y, m);
 }
 
 fn slices_xor<'a>(output: &mut [&mut [u8]], input: impl Iterator<Item = &'a [u8]>) {
