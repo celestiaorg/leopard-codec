@@ -19,10 +19,25 @@ bytes = { version = "1", default-features = false }
 thiserror = { version = "2", default-features = false }
 
 [dev-dependencies]
+criterion = "0.7"
 go-leopard = { path = "go-leopard" }
 proptest = "1"
 rand = "0.9"
+reed-solomon-simd = "3.1"
 test-strategy = "0.4"
+
+[features]
+# Exposes internal kernels to the benchmarks only; not a public API.
+bench-internals = []
+
+[[bench]]
+name = "leopard"
+harness = false
+
+[[bench]]
+name = "kernels"
+harness = false
+required-features = ["bench-internals"]
 
 [workspace]
 members = ["go-leopard"]
