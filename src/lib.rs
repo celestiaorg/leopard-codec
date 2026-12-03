@@ -763,8 +763,7 @@ fn ifft_dit_encoder<F: Field>(
         // assume that dist = m / 2
         debug_assert_eq!(dist * 2, m);
 
-        // never the MODULUS, as its index is not a power of two minus one
-        let m = F::prepare(skew_lut[dist]);
+        let m = butterfly::<F>(skew_lut[dist]);
 
         let (x, y) = work.split_at_mut(dist);
         for i in 0..dist {
@@ -841,31 +840,20 @@ fn ifft_dit4<F: Field>(
     let (dist2, dist3) = dist2.split_at_mut(dist);
 
     // First layer:
-    if let Some(m) = m01 {
-        ifft_dit2::<F>(dist0[0], dist1[0], m);
-    } else {
-        slice_xor(&*dist0[0], dist1[0]);
-    }
-
-    if let Some(m) = m23 {
-        ifft_dit2::<F>(dist2[0], dist3[0], m);
-    } else {
-        slice_xor(&*dist2[0], dist3[0]);
-    }
+    ifft_dit2::<F>(dist0[0], dist1[0], m01);
+    ifft_dit2::<F>(dist2[0], dist3[0], m23);
 
     // Second layer:
-    if let Some(m) = m02 {
-        ifft_dit2::<F>(dist0[0], dist2[0], m);
-        ifft_dit2::<F>(dist1[0], dist3[0], m);
-    } else {
-        slice_xor(&*dist0[0], dist2[0]);
-        slice_xor(&*dist1[0], dist3[0]);
-    }
+    ifft_dit2::<F>(dist0[0], dist2[0], m02);
+    ifft_dit2::<F>(dist1[0], dist3[0], m02);
 }
 
-fn ifft_dit2<F: Field>(x: &mut [u8], y: &mut [u8], m: &F::Mul) {
+// 2-way butterfly inverse, only the xor if the multiplier is exp(MODULUS)
+fn ifft_dit2<F: Field>(x: &mut [u8], y: &mut [u8], m: &Option<F::Mul>) {
     slice_xor(&*x, y);
-    F::mul_add(x, y, m);
+    if let Some(m) = m {
+        F::mul_add(x, y, m);
+    }
 }
 
 // In-place FFT for encoder and decoder
@@ -896,12 +884,7 @@ fn fft_dit<F: Field>(work: &mut [&mut [u8]], mtrunc: usize, m: usize, skew_lut: 
     if dist4 == 2 {
         for r in (0..mtrunc).step_by(2) {
             let (x, y) = work.split_at_mut(r + 1);
-
-            if let Some(m) = butterfly::<F>(skew_lut[r]) {
-                fft_dit2::<F>(x[r], y[0], &m);
-            } else {
-                slice_xor(&*x[r], y[0]);
-            }
+            fft_dit2::<F>(x[r], y[0], &butterfly::<F>(skew_lut[r]));
         }
     }
 }
@@ -917,37 +900,24 @@ fn fft_dit4<F: Field>(
     // TODO: support AVX2 if enabled
     // No simd version
 
-    // First layer:
     let (dist0, dist1) = work.split_at_mut(dist);
     let (dist1, dist2) = dist1.split_at_mut(dist);
     let (dist2, dist3) = dist2.split_at_mut(dist);
 
     // First layer:
-    if let Some(m) = m02 {
-        fft_dit2::<F>(dist0[0], dist2[0], m);
-        fft_dit2::<F>(dist1[0], dist3[0], m);
-    } else {
-        slice_xor(&*dist0[0], dist2[0]);
-        slice_xor(&*dist1[0], dist3[0]);
-    }
+    fft_dit2::<F>(dist0[0], dist2[0], m02);
+    fft_dit2::<F>(dist1[0], dist3[0], m02);
 
     // Second layer:
-    if let Some(m) = m01 {
-        fft_dit2::<F>(dist0[0], dist1[0], m);
-    } else {
-        slice_xor(&*dist0[0], dist1[0]);
-    }
-
-    if let Some(m) = m23 {
-        fft_dit2::<F>(dist2[0], dist3[0], m);
-    } else {
-        slice_xor(&*dist2[0], dist3[0]);
-    }
+    fft_dit2::<F>(dist0[0], dist1[0], m01);
+    fft_dit2::<F>(dist2[0], dist3[0], m23);
 }
 
-// 2-way butterfly forward
-fn fft_dit2<F: Field>(x: &mut [u8], y: &mut [u8], m: &F::Mul) {
-    F::mul_add(x, y, m);
+// 2-way butterfly forward, only the xor if the multiplier is exp(MODULUS)
+fn fft_dit2<F: Field>(x: &mut [u8], y: &mut [u8], m: &Option<F::Mul>) {
+    if let Some(m) = m {
+        F::mul_add(x, y, m);
+    }
     slice_xor(&*x, y);
 }
 
