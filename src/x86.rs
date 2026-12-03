@@ -71,12 +71,15 @@ pub(crate) fn gf8_butterfly_gfni<const FFT: bool>(x: &mut [u8], y: &mut [u8], a:
 /// The bit matrix for `vgf2p8affineqb` of the linear map with these images of the
 /// bits `1 << k`: row `i` (byte `7 - i`) has bit `k` set if image `k` has bit `i`.
 pub(crate) fn bit_matrix(images: [u8; 8]) -> u64 {
-    let mut matrix = 0;
-    for i in 0..8 {
-        let row = (0..8).fold(0u64, |row, k| row | (((images[k] >> i) & 1) as u64) << k);
-        matrix |= row << (8 * (7 - i));
-    }
-    matrix
+    // transpose the 8x8 bits with image k in byte k, then reverse the rows
+    let mut x = u64::from_le_bytes(images);
+    let t = (x ^ (x >> 7)) & 0x00aa_00aa_00aa_00aa;
+    x ^= t ^ (t << 7);
+    let t = (x ^ (x >> 14)) & 0x0000_cccc_0000_cccc;
+    x ^= t ^ (t << 14);
+    let t = (x ^ (x >> 28)) & 0x0000_0000_f0f0_f0f0;
+    x ^= t ^ (t << 28);
+    x.swap_bytes()
 }
 
 /// 64 byte blocks of 32 elements, low bytes in the first and high bytes in the second half.
