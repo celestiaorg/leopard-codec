@@ -1,5 +1,5 @@
 use std::array;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use crate::{fwht, Field};
 
@@ -47,10 +47,13 @@ impl Field for Gf16 {
         (a as u32 * b as u32 % MODULUS as u32) as u16
     }
 
-    type Mul = [[u16; 256]; 2];
+    type Mul = &'static [[u16; 256]; 2];
 
+    /// Built on first use and kept, as the FFTs use the same multipliers for
+    /// every call with the same amount of shards.
     fn prepare(log_m: u16) -> Self::Mul {
-        byte_tables(log_m)
+        static CACHE: [OnceLock<Box<[[u16; 256]; 2]>>; ORDER] = [const { OnceLock::new() }; ORDER];
+        CACHE[log_m as usize].get_or_init(|| Box::new(byte_tables(log_m)))
     }
 
     fn mul_add(x: &mut [u8], y: &[u8], m: &Self::Mul) {
