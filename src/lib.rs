@@ -574,23 +574,27 @@ impl Field for Gf8 {
 
     /// Products of the 16 values of the low and of the high nibble: multiplying by a
     /// constant is linear over GF(2), so a product is the xor of these two.
-    type Mul = [[u8; 16]; 2];
+    type Mul = &'static Gf8Mul;
 
     fn prepare(log_m: u8) -> Self::Mul {
-        let products = &lut::MUL[log_m as usize];
-        [
-            std::array::from_fn(|v| products[v]),
-            std::array::from_fn(|v| products[v << 4]),
-        ]
+        static MULS: std::sync::LazyLock<Box<[Gf8Mul; ORDER]>> = std::sync::LazyLock::new(|| {
+            Box::new(std::array::from_fn(|log_m| Gf8Mul::new(log_m as u8)))
+        });
+        &MULS[log_m as usize]
     }
 
     fn mul_add(x: &mut [u8], y: &[u8], m: &Self::Mul) {
         #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("gfni") {
+            // SAFETY: avx2 and gfni are available
+            return unsafe { x86::gf8_mul_gfni::<true>(x, y, m.affine) };
+        }
+        #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") {
             // SAFETY: avx2 is available
-            return unsafe { x86::gf8_mul::<true>(x, y, m) };
+            return unsafe { x86::gf8_mul::<true>(x, y, &m.nibbles) };
         }
-        let products = basis_products(m);
+        let products = basis_products(&m.nibbles);
         for (x, y) in x
             .as_chunks_mut::<64>()
             .0
@@ -606,11 +610,16 @@ impl Field for Gf8 {
 
     fn mul(out: &mut [u8], input: &[u8], m: &Self::Mul) {
         #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("gfni") {
+            // SAFETY: avx2 and gfni are available
+            return unsafe { x86::gf8_mul_gfni::<false>(out, input, m.affine) };
+        }
+        #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") {
             // SAFETY: avx2 is available
-            return unsafe { x86::gf8_mul::<false>(out, input, m) };
+            return unsafe { x86::gf8_mul::<false>(out, input, &m.nibbles) };
         }
-        let products = basis_products(m);
+        let products = basis_products(&m.nibbles);
         for (out, input) in out
             .as_chunks_mut::<64>()
             .0
@@ -624,11 +633,16 @@ impl Field for Gf8 {
     // In one pass per 64 bytes, which is still vectorized.
     fn fft2(x: &mut [u8], y: &mut [u8], m: &Self::Mul) {
         #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("gfni") {
+            // SAFETY: avx2 and gfni are available
+            return unsafe { x86::gf8_butterfly_gfni::<true>(x, y, m.affine) };
+        }
+        #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") {
             // SAFETY: avx2 is available
-            return unsafe { x86::gf8_butterfly::<true>(x, y, m) };
+            return unsafe { x86::gf8_butterfly::<true>(x, y, &m.nibbles) };
         }
-        let products = basis_products(m);
+        let products = basis_products(&m.nibbles);
         for (x, y) in x
             .as_chunks_mut::<64>()
             .0
@@ -645,11 +659,16 @@ impl Field for Gf8 {
 
     fn ifft2(x: &mut [u8], y: &mut [u8], m: &Self::Mul) {
         #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("gfni") {
+            // SAFETY: avx2 and gfni are available
+            return unsafe { x86::gf8_butterfly_gfni::<false>(x, y, m.affine) };
+        }
+        #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") {
             // SAFETY: avx2 is available
-            return unsafe { x86::gf8_butterfly::<false>(x, y, m) };
+            return unsafe { x86::gf8_butterfly::<false>(x, y, &m.nibbles) };
         }
-        let products = basis_products(m);
+        let products = basis_products(&m.nibbles);
         for (x, y) in x
             .as_chunks_mut::<64>()
             .0
@@ -663,6 +682,31 @@ impl Field for Gf8 {
             for (x, p) in x.iter_mut().zip(product) {
                 *x ^= p;
             }
+        }
+    }
+}
+
+/// The ways to multiply by one constant in the 8-bit field.
+struct Gf8Mul {
+    /// Products of the 16 values of the low and of the high nibble: multiplying by a
+    /// constant is linear over GF(2), so a product is the xor of these two.
+    nibbles: [[u8; 16]; 2],
+    /// Bit matrix of the multiplication.
+    #[cfg(target_arch = "x86_64")]
+    affine: u64,
+}
+
+impl Gf8Mul {
+    fn new(log_m: u8) -> Self {
+        let products = &lut::MUL[log_m as usize];
+        let nibbles = [
+            std::array::from_fn(|v| products[v]),
+            std::array::from_fn(|v| products[v << 4]),
+        ];
+        Gf8Mul {
+            #[cfg(target_arch = "x86_64")]
+            affine: x86::bit_matrix(basis_products(&nibbles)),
+            nibbles,
         }
     }
 }
@@ -1477,7 +1521,28 @@ mod tests {
             let iy = xor(&x, &y);
             assert_eq!((&gx, &gy), (&xor(&x, &product(&iy)), &iy), "ifft2 {log_m}");
 
-            let products = basis_products(&m);
+            // avx2 kernels, also where gfni ones are used
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") {
+                let mut got = x.clone();
+                // SAFETY: avx2 is available
+                unsafe { x86::gf8_mul::<true>(&mut got, &y, &m.nibbles) };
+                assert_eq!(got, xor(&x, &product(&y)), "avx2 mul_add {log_m}");
+                let (mut gx, mut gy) = (x.clone(), y.clone());
+                // SAFETY: avx2 is available
+                unsafe { x86::gf8_butterfly::<true>(&mut gx, &mut gy, &m.nibbles) };
+                assert_eq!((&gx, &gy), (&fx, &xor(&y, &fx)), "avx2 fft2 {log_m}");
+                let (mut gx, mut gy) = (x.clone(), y.clone());
+                // SAFETY: avx2 is available
+                unsafe { x86::gf8_butterfly::<false>(&mut gx, &mut gy, &m.nibbles) };
+                assert_eq!(
+                    (&gx, &gy),
+                    (&xor(&x, &product(&iy)), &iy),
+                    "avx2 ifft2 {log_m}"
+                );
+            }
+
+            let products = basis_products(&m.nibbles);
             let got: Vec<u8> = y
                 .as_chunks::<64>()
                 .0

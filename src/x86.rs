@@ -54,6 +54,20 @@ pub(crate) fn gf8_butterfly<const FFT: bool>(x: &mut [u8], y: &mut [u8], t: &[[u
     gf8_butterfly_loop::<FFT>(x, y, |v| gf8_shuffle(v, &t));
 }
 
+/// [`gf8_mul`] with the bit matrix `a` of the multiplication.
+#[target_feature(enable = "avx2,gfni")]
+pub(crate) fn gf8_mul_gfni<const ADD: bool>(x: &mut [u8], y: &[u8], a: u64) {
+    let a = _mm256_set1_epi64x(a as i64);
+    gf8_mul_loop::<ADD>(x, y, |v| _mm256_gf2p8affine_epi64_epi8::<0>(v, a));
+}
+
+/// [`gf8_butterfly`] with the bit matrix `a` of the multiplication.
+#[target_feature(enable = "avx2,gfni")]
+pub(crate) fn gf8_butterfly_gfni<const FFT: bool>(x: &mut [u8], y: &mut [u8], a: u64) {
+    let a = _mm256_set1_epi64x(a as i64);
+    gf8_butterfly_loop::<FFT>(x, y, |v| _mm256_gf2p8affine_epi64_epi8::<0>(v, a));
+}
+
 /// The bit matrix for `vgf2p8affineqb` of the linear map with these images of the
 /// bits `1 << k`: row `i` (byte `7 - i`) has bit `k` set if image `k` has bit `i`.
 pub(crate) fn bit_matrix(images: [u8; 8]) -> u64 {
