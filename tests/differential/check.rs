@@ -3,7 +3,7 @@
 //! Shared by the proptests and the fuzz target.
 
 use go_leopard::Error as GoError;
-use leopard_codec::LeopardError;
+use leopard_codec::{Gf16, Leopard, LeopardError};
 
 #[derive(Debug)]
 pub struct Input {
@@ -43,8 +43,8 @@ pub fn check(input: &Input) {
         Codec<GoError>,
     ) = if gf16 {
         (
-            leopard_codec::encode_gf16,
-            leopard_codec::reconstruct_gf16,
+            encode_gf16,
+            reconstruct_gf16,
             go_leopard::encode_gf16,
             go_leopard::reconstruct_gf16,
         )
@@ -102,7 +102,18 @@ fn go_error(error: &LeopardError) -> GoError {
         LeopardError::UnequalShardsLengths => GoError::ShardSize,
         LeopardError::InvalidShardSize(_) => GoError::InvalidShardSize,
         LeopardError::TooFewShards(..) => GoError::TooFewShards,
+        LeopardError::ShardNumberMismatch(..) => unreachable!("codec created for the given shards"),
     }
+}
+
+// Only the variant of the error is compared, so amounts invalid for `Leopard::new`
+// don't need to be reported with the same total.
+fn encode_gf16(shards: &mut [Vec<u8>], data_shards: usize) -> Result<(), LeopardError> {
+    Leopard::<Gf16>::new(data_shards, shards.len().saturating_sub(data_shards))?.encode(shards)
+}
+
+fn reconstruct_gf16(shards: &mut [Vec<u8>], data_shards: usize) -> Result<(), LeopardError> {
+    Leopard::<Gf16>::new(data_shards, shards.len().saturating_sub(data_shards))?.reconstruct(shards)
 }
 
 fn random_shards(shards: usize, shard_size: usize, seed: u64) -> Vec<Vec<u8>> {
