@@ -58,6 +58,11 @@ impl Field for Gf16 {
 
     fn mul_add(x: &mut [u8], y: &[u8], m: &Self::Mul) {
         #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("gfni") {
+            // SAFETY: avx2 and gfni are available
+            return unsafe { crate::x86::gf16_mul_gfni::<true>(x, y, &m.affine) };
+        }
+        #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") {
             // SAFETY: avx2 is available
             return unsafe { crate::x86::gf16_mul::<true>(x, y, &m.shuffle) };
@@ -66,6 +71,11 @@ impl Field for Gf16 {
     }
 
     fn fft2(x: &mut [u8], y: &mut [u8], m: &Self::Mul) {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("gfni") {
+            // SAFETY: avx2 and gfni are available
+            return unsafe { crate::x86::gf16_butterfly_gfni::<true>(x, y, &m.affine) };
+        }
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") {
             // SAFETY: avx2 is available
@@ -77,6 +87,11 @@ impl Field for Gf16 {
 
     fn ifft2(x: &mut [u8], y: &mut [u8], m: &Self::Mul) {
         #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("gfni") {
+            // SAFETY: avx2 and gfni are available
+            return unsafe { crate::x86::gf16_butterfly_gfni::<false>(x, y, &m.affine) };
+        }
+        #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") {
             // SAFETY: avx2 is available
             return unsafe { crate::x86::gf16_butterfly::<false>(x, y, &m.shuffle) };
@@ -87,6 +102,11 @@ impl Field for Gf16 {
 
     fn mul(out: &mut [u8], input: &[u8], m: &Self::Mul) {
         #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("gfni") {
+            // SAFETY: avx2 and gfni are available
+            return unsafe { crate::x86::gf16_mul_gfni::<false>(out, input, &m.affine) };
+        }
+        #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") {
             // SAFETY: avx2 is available
             return unsafe { crate::x86::gf16_mul::<false>(out, input, &m.shuffle) };
@@ -95,6 +115,12 @@ impl Field for Gf16 {
     }
 
     fn mul_once(out: &mut [u8], input: &[u8], log_m: u16) {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("gfni") {
+            let affine = bit_matrices(&nibble_products(log_m));
+            // SAFETY: avx2 and gfni are available
+            return unsafe { crate::x86::gf16_mul_gfni::<false>(out, input, &affine) };
+        }
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") {
             let shuffle = shuffle_tables(&nibble_products(log_m));
@@ -164,6 +190,9 @@ pub(crate) struct MulTables {
     /// Low and high bytes of the nibble products, see [`shuffle_tables`].
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     shuffle: [[u8; 16]; 8],
+    /// Bit matrices, see [`bit_matrices`].
+    #[cfg(target_arch = "x86_64")]
+    affine: [u64; 4],
 }
 
 impl MulTables {
@@ -184,6 +213,8 @@ impl MulTables {
         MulTables {
             bytes,
             shuffle: shuffle_tables(&nibbles),
+            #[cfg(target_arch = "x86_64")]
+            affine: bit_matrices(&nibbles),
         }
     }
 }
@@ -202,6 +233,18 @@ fn nibble_products(log_m: u16) -> [[u16; 16]; 4] {
         }
     }
     nibbles
+}
+
+/// `a[2i + j]` is the bit matrix mapping byte `i` of an element to byte `j` of its product.
+#[cfg(target_arch = "x86_64")]
+fn bit_matrices(nibbles: &[[u16; 16]; 4]) -> [u64; 4] {
+    array::from_fn(|ij| {
+        let (i, j) = (ij / 2, ij % 2);
+        crate::x86::bit_matrix(array::from_fn(|k| {
+            let bit = 8 * i + k;
+            nibbles[bit / 4][1 << (bit % 4)].to_le_bytes()[j]
+        }))
+    })
 }
 
 /// `t[2j]` and `t[2j + 1]` are the low and high bytes of `n[j]`, for byte shuffles.
@@ -316,6 +359,13 @@ mod tests {
 
     use super::*;
 
+    /// `x[] ^ y[] * m` with the scalar byte tables.
+    fn ix_or(x: &[u8], y: &[u8], m: &MulTables) -> Vec<u8> {
+        let mut x = x.to_vec();
+        mul_with(&mut x, y, &m.bytes, |x, p| *x ^= p);
+        x
+    }
+
     /// The kernels used on this machine against the scalar byte tables and bit slicing.
     #[test]
     fn kernels_match_scalar() {
@@ -356,6 +406,24 @@ mod tests {
             let mut ix = x.clone();
             mul_with(&mut ix, &iy, &m.bytes, |x, p| *x ^= p);
             assert_eq!((&gx, &gy), (&ix, &iy), "ifft2 {log_m}");
+
+            // avx2 kernels, also where gfni ones are used
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") {
+                use crate::x86::{gf16_butterfly, gf16_mul};
+                let mut got = x.clone();
+                // SAFETY: avx2 is available
+                unsafe { gf16_mul::<true>(&mut got, &y, &m.shuffle) };
+                assert_eq!(got, ix_or(&x, &y, m), "avx2 mul_add {log_m}");
+                let (mut gx, mut gy) = (x.clone(), y.clone());
+                // SAFETY: avx2 is available
+                unsafe { gf16_butterfly::<true>(&mut gx, &mut gy, &m.shuffle) };
+                assert_eq!((&gx, &gy), (&fx, &fy), "avx2 fft2 {log_m}");
+                let (mut gx, mut gy) = (x.clone(), y.clone());
+                // SAFETY: avx2 is available
+                unsafe { gf16_butterfly::<false>(&mut gx, &mut gy, &m.shuffle) };
+                assert_eq!((&gx, &gy), (&ix, &iy), "avx2 ifft2 {log_m}");
+            }
         }
     }
 }

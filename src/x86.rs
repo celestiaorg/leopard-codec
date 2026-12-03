@@ -1,15 +1,78 @@
 //! x86_64 kernels, called only after runtime feature detection.
+//!
+//! Multiplying by a constant is linear over GF(2), so a product is the xor of the
+//! products of an element's nibbles, looked up with byte shuffles (avx2), or a bit
+//! matrix applied to each byte (gfni).
 
 use core::arch::x86_64::*;
 
 /// 16-bit field: `x[] ^= y[] * m` if `ADD`, else `x[] = y[] * m`.
 ///
 /// `t[2 * j]` and `t[2 * j + 1]` are the low and high bytes of the products of
-/// the 16 values of the element's nibble `j`, the product of an element is the
-/// xor of the products of its nibbles.
+/// the 16 values of the element's nibble `j`.
 #[target_feature(enable = "avx2")]
 pub(crate) fn gf16_mul<const ADD: bool>(x: &mut [u8], y: &[u8], t: &[[u8; 16]; 8]) {
-    let t = gf16_tables(t);
+    let t = broadcast(t);
+    gf16_mul_loop::<ADD>(x, y, |lo, hi| gf16_shuffle(lo, hi, &t));
+}
+
+/// 16-bit field butterfly in one pass, FFT: `x[] ^= y[] * m; y[] ^= x[]`,
+/// IFFT: `y[] ^= x[]; x[] ^= y[] * m`. `t` as in [`gf16_mul`].
+#[target_feature(enable = "avx2")]
+pub(crate) fn gf16_butterfly<const FFT: bool>(x: &mut [u8], y: &mut [u8], t: &[[u8; 16]; 8]) {
+    let t = broadcast(t);
+    gf16_butterfly_loop::<FFT>(x, y, |lo, hi| gf16_shuffle(lo, hi, &t));
+}
+
+/// [`gf16_mul`] with bit matrices: `a[2 * i + j]` maps input byte `i` to output byte `j`.
+#[target_feature(enable = "avx2,gfni")]
+pub(crate) fn gf16_mul_gfni<const ADD: bool>(x: &mut [u8], y: &[u8], a: &[u64; 4]) {
+    let a = a.map(|a| _mm256_set1_epi64x(a as i64));
+    gf16_mul_loop::<ADD>(x, y, |lo, hi| gf16_affine(lo, hi, &a));
+}
+
+/// [`gf16_butterfly`] with bit matrices as in [`gf16_mul_gfni`].
+#[target_feature(enable = "avx2,gfni")]
+pub(crate) fn gf16_butterfly_gfni<const FFT: bool>(x: &mut [u8], y: &mut [u8], a: &[u64; 4]) {
+    let a = a.map(|a| _mm256_set1_epi64x(a as i64));
+    gf16_butterfly_loop::<FFT>(x, y, |lo, hi| gf16_affine(lo, hi, &a));
+}
+
+/// 8-bit field: `x[] ^= y[] * m` if `ADD`, else `x[] = y[] * m`.
+///
+/// `t[0]` and `t[1]` are the products of the 16 values of the low and high nibble.
+#[target_feature(enable = "avx2")]
+pub(crate) fn gf8_mul<const ADD: bool>(x: &mut [u8], y: &[u8], t: &[[u8; 16]; 2]) {
+    let t = broadcast(t);
+    gf8_mul_loop::<ADD>(x, y, |v| gf8_shuffle(v, &t));
+}
+
+/// 8-bit field butterfly in one pass, as [`gf16_butterfly`]. `t` as in [`gf8_mul`].
+#[target_feature(enable = "avx2")]
+pub(crate) fn gf8_butterfly<const FFT: bool>(x: &mut [u8], y: &mut [u8], t: &[[u8; 16]; 2]) {
+    let t = broadcast(t);
+    gf8_butterfly_loop::<FFT>(x, y, |v| gf8_shuffle(v, &t));
+}
+
+/// The bit matrix for `vgf2p8affineqb` of the linear map with these images of the
+/// bits `1 << k`: row `i` (byte `7 - i`) has bit `k` set if image `k` has bit `i`.
+pub(crate) fn bit_matrix(images: [u8; 8]) -> u64 {
+    let mut matrix = 0;
+    for i in 0..8 {
+        let row = (0..8).fold(0u64, |row, k| row | (((images[k] >> i) & 1) as u64) << k);
+        matrix |= row << (8 * (7 - i));
+    }
+    matrix
+}
+
+/// 64 byte blocks of 32 elements, low bytes in the first and high bytes in the second half.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn gf16_mul_loop<const ADD: bool>(
+    x: &mut [u8],
+    y: &[u8],
+    product: impl Fn(__m256i, __m256i) -> [__m256i; 2],
+) {
     for (x, y) in x
         .as_chunks_mut::<64>()
         .0
@@ -18,27 +81,25 @@ pub(crate) fn gf16_mul<const ADD: bool>(x: &mut [u8], y: &[u8], t: &[[u8; 16]; 8
     {
         // SAFETY: the chunks are 64 bytes, read and written unaligned as two halves of 32
         unsafe {
-            let y_lo = _mm256_loadu_si256(y.as_ptr().cast());
-            let y_hi = _mm256_loadu_si256(y.as_ptr().add(32).cast());
-            let [mut lo, mut hi] = gf16_product(y_lo, y_hi, &t);
-
-            let x_lo = x.as_mut_ptr().cast::<__m256i>();
-            let x_hi = x.as_mut_ptr().add(32).cast::<__m256i>();
+            let y = [y.as_ptr(), y.as_ptr().add(32)].map(|p| _mm256_loadu_si256(p.cast()));
+            let x = [x.as_mut_ptr(), x.as_mut_ptr().add(32)].map(|p| p.cast::<__m256i>());
+            let mut p = product(y[0], y[1]);
             if ADD {
-                lo = _mm256_xor_si256(lo, _mm256_loadu_si256(x_lo));
-                hi = _mm256_xor_si256(hi, _mm256_loadu_si256(x_hi));
+                p = [0, 1].map(|i| _mm256_xor_si256(p[i], _mm256_loadu_si256(x[i])));
             }
-            _mm256_storeu_si256(x_lo, lo);
-            _mm256_storeu_si256(x_hi, hi);
+            _mm256_storeu_si256(x[0], p[0]);
+            _mm256_storeu_si256(x[1], p[1]);
         }
     }
 }
 
-/// 16-bit field butterfly in one pass, FFT: `x[] ^= y[] * m; y[] ^= x[]`,
-/// IFFT: `y[] ^= x[]; x[] ^= y[] * m`. `t` as in [`gf16_mul`].
+#[inline]
 #[target_feature(enable = "avx2")]
-pub(crate) fn gf16_butterfly<const FFT: bool>(x: &mut [u8], y: &mut [u8], t: &[[u8; 16]; 8]) {
-    let t = gf16_tables(t);
+fn gf16_butterfly_loop<const FFT: bool>(
+    x: &mut [u8],
+    y: &mut [u8],
+    product: impl Fn(__m256i, __m256i) -> [__m256i; 2],
+) {
     for (x, y) in x
         .as_chunks_mut::<64>()
         .0
@@ -47,45 +108,91 @@ pub(crate) fn gf16_butterfly<const FFT: bool>(x: &mut [u8], y: &mut [u8], t: &[[
     {
         // SAFETY: the chunks are 64 bytes, read and written unaligned as two halves of 32
         unsafe {
-            let x_ptr = [
-                x.as_mut_ptr().cast::<__m256i>(),
-                x.as_mut_ptr().add(32).cast(),
-            ];
-            let y_ptr = [
-                y.as_mut_ptr().cast::<__m256i>(),
-                y.as_mut_ptr().add(32).cast(),
-            ];
-            let mut xv = x_ptr.map(|p| _mm256_loadu_si256(p));
-            let mut yv = y_ptr.map(|p| _mm256_loadu_si256(p));
+            let x = [x.as_mut_ptr(), x.as_mut_ptr().add(32)].map(|p| p.cast::<__m256i>());
+            let y = [y.as_mut_ptr(), y.as_mut_ptr().add(32)].map(|p| p.cast::<__m256i>());
+            let mut xv = x.map(|p| _mm256_loadu_si256(p));
+            let mut yv = y.map(|p| _mm256_loadu_si256(p));
             if FFT {
-                let p = gf16_product(yv[0], yv[1], &t);
+                let p = product(yv[0], yv[1]);
                 xv = [0, 1].map(|i| _mm256_xor_si256(xv[i], p[i]));
                 yv = [0, 1].map(|i| _mm256_xor_si256(yv[i], xv[i]));
             } else {
                 yv = [0, 1].map(|i| _mm256_xor_si256(yv[i], xv[i]));
-                let p = gf16_product(yv[0], yv[1], &t);
+                let p = product(yv[0], yv[1]);
                 xv = [0, 1].map(|i| _mm256_xor_si256(xv[i], p[i]));
             }
             for i in 0..2 {
-                _mm256_storeu_si256(x_ptr[i], xv[i]);
-                _mm256_storeu_si256(y_ptr[i], yv[i]);
+                _mm256_storeu_si256(x[i], xv[i]);
+                _mm256_storeu_si256(y[i], yv[i]);
             }
         }
     }
 }
 
+#[inline]
 #[target_feature(enable = "avx2")]
-fn gf16_tables(t: &[[u8; 16]; 8]) -> [__m256i; 8] {
+fn gf8_mul_loop<const ADD: bool>(x: &mut [u8], y: &[u8], product: impl Fn(__m256i) -> __m256i) {
+    for (x, y) in x
+        .as_chunks_mut::<32>()
+        .0
+        .iter_mut()
+        .zip(y.as_chunks::<32>().0)
+    {
+        // SAFETY: the chunks are 32 bytes, read and written unaligned
+        unsafe {
+            let mut p = product(_mm256_loadu_si256(y.as_ptr().cast()));
+            if ADD {
+                p = _mm256_xor_si256(p, _mm256_loadu_si256(x.as_ptr().cast()));
+            }
+            _mm256_storeu_si256(x.as_mut_ptr().cast(), p);
+        }
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn gf8_butterfly_loop<const FFT: bool>(
+    x: &mut [u8],
+    y: &mut [u8],
+    product: impl Fn(__m256i) -> __m256i,
+) {
+    for (x, y) in x
+        .as_chunks_mut::<32>()
+        .0
+        .iter_mut()
+        .zip(y.as_chunks_mut::<32>().0)
+    {
+        // SAFETY: the chunks are 32 bytes, read and written unaligned
+        unsafe {
+            let mut xv = _mm256_loadu_si256(x.as_ptr().cast());
+            let mut yv = _mm256_loadu_si256(y.as_ptr().cast());
+            if FFT {
+                xv = _mm256_xor_si256(xv, product(yv));
+                yv = _mm256_xor_si256(yv, xv);
+            } else {
+                yv = _mm256_xor_si256(yv, xv);
+                xv = _mm256_xor_si256(xv, product(yv));
+            }
+            _mm256_storeu_si256(x.as_mut_ptr().cast(), xv);
+            _mm256_storeu_si256(y.as_mut_ptr().cast(), yv);
+        }
+    }
+}
+
+/// 16 byte tables repeated in both 128 bit lanes, for byte shuffles.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn broadcast<const N: usize>(t: &[[u8; 16]; N]) -> [__m256i; N] {
     // SAFETY: each table is 16 bytes, read unaligned
     core::array::from_fn(|i| unsafe {
         _mm256_broadcastsi128_si256(_mm_loadu_si128(t[i].as_ptr().cast()))
     })
 }
 
-/// Low and high bytes of the products of 32 elements.
+/// Low and high bytes of the products of 32 elements, by nibble shuffles.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn gf16_product(lo: __m256i, hi: __m256i, t: &[__m256i; 8]) -> [__m256i; 2] {
+fn gf16_shuffle(lo: __m256i, hi: __m256i, t: &[__m256i; 8]) -> [__m256i; 2] {
     let mask = _mm256_set1_epi8(0x0f);
     let nibbles = [
         _mm256_and_si256(lo, mask),
@@ -102,68 +209,21 @@ fn gf16_product(lo: __m256i, hi: __m256i, t: &[__m256i; 8]) -> [__m256i; 2] {
     product
 }
 
-/// 8-bit field: `x[] ^= y[] * m` if `ADD`, else `x[] = y[] * m`.
-///
-/// `t[0]` and `t[1]` are the products of the 16 values of the low and high nibble.
-#[target_feature(enable = "avx2")]
-pub(crate) fn gf8_mul<const ADD: bool>(x: &mut [u8], y: &[u8], t: &[[u8; 16]; 2]) {
-    let t = gf8_tables(t);
-    for (x, y) in x
-        .as_chunks_mut::<32>()
-        .0
-        .iter_mut()
-        .zip(y.as_chunks::<32>().0)
-    {
-        // SAFETY: the chunks are 32 bytes, read and written unaligned
-        unsafe {
-            let mut product = gf8_product(_mm256_loadu_si256(y.as_ptr().cast()), t);
-            if ADD {
-                product = _mm256_xor_si256(product, _mm256_loadu_si256(x.as_ptr().cast()));
-            }
-            _mm256_storeu_si256(x.as_mut_ptr().cast(), product);
-        }
-    }
-}
-
-/// 8-bit field butterfly in one pass, FFT: `x[] ^= y[] * m; y[] ^= x[]`,
-/// IFFT: `y[] ^= x[]; x[] ^= y[] * m`. `t` as in [`gf8_mul`].
-#[target_feature(enable = "avx2")]
-pub(crate) fn gf8_butterfly<const FFT: bool>(x: &mut [u8], y: &mut [u8], t: &[[u8; 16]; 2]) {
-    let t = gf8_tables(t);
-    for (x, y) in x
-        .as_chunks_mut::<32>()
-        .0
-        .iter_mut()
-        .zip(y.as_chunks_mut::<32>().0)
-    {
-        // SAFETY: the chunks are 32 bytes, read and written unaligned
-        unsafe {
-            let mut xv = _mm256_loadu_si256(x.as_ptr().cast());
-            let mut yv = _mm256_loadu_si256(y.as_ptr().cast());
-            if FFT {
-                xv = _mm256_xor_si256(xv, gf8_product(yv, t));
-                yv = _mm256_xor_si256(yv, xv);
-            } else {
-                yv = _mm256_xor_si256(yv, xv);
-                xv = _mm256_xor_si256(xv, gf8_product(yv, t));
-            }
-            _mm256_storeu_si256(x.as_mut_ptr().cast(), xv);
-            _mm256_storeu_si256(y.as_mut_ptr().cast(), yv);
-        }
-    }
-}
-
-#[target_feature(enable = "avx2")]
-fn gf8_tables(t: &[[u8; 16]; 2]) -> [__m256i; 2] {
-    // SAFETY: each table is 16 bytes, read unaligned
-    core::array::from_fn(|i| unsafe {
-        _mm256_broadcastsi128_si256(_mm_loadu_si128(t[i].as_ptr().cast()))
+/// Low and high bytes of the products of 32 elements, by bit matrices.
+#[inline]
+#[target_feature(enable = "avx2,gfni")]
+fn gf16_affine(lo: __m256i, hi: __m256i, a: &[__m256i; 4]) -> [__m256i; 2] {
+    [0, 1].map(|j| {
+        _mm256_xor_si256(
+            _mm256_gf2p8affine_epi64_epi8::<0>(lo, a[j]),
+            _mm256_gf2p8affine_epi64_epi8::<0>(hi, a[2 + j]),
+        )
     })
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn gf8_product(v: __m256i, t: [__m256i; 2]) -> __m256i {
+fn gf8_shuffle(v: __m256i, t: &[__m256i; 2]) -> __m256i {
     let mask = _mm256_set1_epi8(0x0f);
     let lo = _mm256_shuffle_epi8(t[0], _mm256_and_si256(v, mask));
     let hi = _mm256_shuffle_epi8(t[1], _mm256_and_si256(_mm256_srli_epi64(v, 4), mask));
