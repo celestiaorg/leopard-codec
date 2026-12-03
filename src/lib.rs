@@ -385,7 +385,7 @@ fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, 
     }
 
     let one = F::Elem::from(1);
-    let mut err_locs = vec![F::Elem::default(); F::ORDER];
+    let mut err_locs = vec![F::Elem::default(); n];
 
     for (&is_empty, err_loc) in empty_shards_mask
         .iter()
@@ -413,14 +413,24 @@ fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, 
 
     // TODO: No inversion...
 
-    // Evaluate error locator polynomial8
-    fwht::<F>(&mut err_locs, m + data_shards);
+    // Evaluate error locator polynomial: FWHT, multiply by log_walsh, FWHT, all of
+    // ORDER size. Only the first n values are used. The input is zero from n on, so
+    // the first FWHT repeats with period n, and the first n values of the second one
+    // only depend on the sums of its inputs which are equal modulo n.
+    fwht::<F>(&mut err_locs, n, m + data_shards);
 
-    for (err, &log_walsh) in err_locs.iter_mut().zip(F::log_walsh()) {
+    let mut log_walsh = F::log_walsh().chunks_exact(n);
+    let mut folded = log_walsh.next().unwrap().to_vec();
+    for chunk in log_walsh {
+        for (folded, &log_walsh) in folded.iter_mut().zip(chunk) {
+            *folded = F::add_mod(*folded, log_walsh);
+        }
+    }
+    for (err, log_walsh) in err_locs.iter_mut().zip(folded) {
         *err = F::mul_mod(*err, log_walsh);
     }
 
-    fwht::<F>(&mut err_locs, F::ORDER);
+    fwht::<F>(&mut err_locs, n, n);
 
     let mut work_mem = vec![0u8; shard_size * n];
     let mut work: Vec<_> = work_mem.chunks_exact_mut(shard_size).collect();
@@ -692,16 +702,15 @@ fn bitsliced_mul(input: &[u8; 64], products: &[u8; BITS]) -> [u8; 64] {
     out
 }
 
-// Decimation in time (DIT) Fast Walsh-Hadamard Transform of `F::ORDER` elements
+// Decimation in time (DIT) Fast Walsh-Hadamard Transform of `m` elements
 // Unrolls pairs of layers to perform cross-layer operations in registers
 // mtrunc: Number of elements that are non-zero at the front of data
-fn fwht<F: Field>(data: &mut [F::Elem], mtrunc: usize) {
+fn fwht<F: Field>(data: &mut [F::Elem], m: usize, mtrunc: usize) {
     // Decimation in time: Unroll 2 layers at a time
-    // The order of both fields is a power of 4, so there is never a single layer left
     let mut dist: usize = 1;
     let mut dist4: usize = 4;
 
-    while dist4 <= F::ORDER {
+    while dist4 <= m {
         for offset in (0..mtrunc).step_by(dist4) {
             for offset in offset..offset + dist {
                 // TODO: maybe in rust not faster
@@ -727,6 +736,14 @@ fn fwht<F: Field>(data: &mut [F::Elem], mtrunc: usize) {
         }
         dist = dist4;
         dist4 <<= 2;
+    }
+
+    // If there is one layer left:
+    if dist < m {
+        let (first, second) = data.split_at_mut(dist);
+        for (a, b) in first.iter_mut().zip(second) {
+            (*a, *b) = fwht2alt::<F>(*a, *b);
+        }
     }
 }
 
@@ -1491,7 +1508,7 @@ mod tests {
                     dist *= 2;
                 }
 
-                fwht::<F>(&mut data, mtrunc);
+                fwht::<F>(&mut data, order, mtrunc);
 
                 let data: Vec<usize> = data.into_iter().map(|x| x.into() % modulus).collect();
                 assert!(data == expected, "fwht truncated to {mtrunc}");

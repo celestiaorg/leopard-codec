@@ -62,7 +62,7 @@ fn init_log_walsh_table() -> [u8; ORDER] {
         *log_walsh = log;
     }
 
-    fwht::<Gf8>(&mut log_walsh, ORDER);
+    fwht::<Gf8>(&mut log_walsh, ORDER, ORDER);
 
     log_walsh
 }
