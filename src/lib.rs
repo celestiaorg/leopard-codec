@@ -1788,7 +1788,8 @@ mod tests {
 
     fn encode_as(shards: &mut [Vec<u8>], data_shards: usize, gf16: bool) -> Result<()> {
         if gf16 {
-            Leopard::<Gf16>::new(data_shards, shards.len() - data_shards)?.encode(shards)
+            Leopard::<Gf16>::new(data_shards, shards.len().saturating_sub(data_shards))?
+                .encode(shards)
         } else {
             encode(shards, data_shards)
         }
@@ -1796,7 +1797,8 @@ mod tests {
 
     fn reconstruct_as(shards: &mut [Vec<u8>], data_shards: usize, gf16: bool) -> Result<()> {
         if gf16 {
-            Leopard::<Gf16>::new(data_shards, shards.len() - data_shards)?.reconstruct(shards)
+            Leopard::<Gf16>::new(data_shards, shards.len().saturating_sub(data_shards))?
+                .reconstruct(shards)
         } else {
             reconstruct(shards, data_shards)
         }
