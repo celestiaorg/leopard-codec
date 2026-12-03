@@ -171,7 +171,7 @@ impl Tables {
 
         let mut log_walsh = log.clone();
         log_walsh[0] = 0;
-        fwht::<Gf16>(&mut log_walsh, ORDER);
+        fwht::<Gf16>(&mut log_walsh, ORDER, ORDER);
 
         Self {
             log,
