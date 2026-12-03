@@ -410,7 +410,7 @@ fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, 
     // work <- present shards times the error locator, other rows stay zero
     for (i, work) in work.iter_mut().enumerate() {
         if let Some(s) = shard_of_row(i).filter(|&s| !empty_shards_mask[s]) {
-            F::mul(work, shards[s], &F::prepare(err_locs[i]));
+            F::mul_once(work, shards[s], err_locs[i]);
         }
     }
 
@@ -436,8 +436,7 @@ fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, 
     for (i, work) in work.iter().enumerate() {
         if needed[i] {
             let s = shard_of_row(i).unwrap();
-            let err_loc = F::prepare(F::sub_mod(F::MODULUS, err_locs[i]));
-            F::mul(shards[s], work, &err_loc);
+            F::mul_once(shards[s], work, F::sub_mod(F::MODULUS, err_locs[i]));
         }
     }
 }
@@ -580,6 +579,10 @@ mod field {
         fn mul_add(x: &mut [u8], y: &[u8], m: &Self::Mul);
         /// out[] = input[] * m, for slices of the same length, a multiple of 64 bytes
         fn mul(out: &mut [u8], input: &[u8], m: &Self::Mul);
+        /// out[] = input[] * exp(log_m), for a multiplier used only once.
+        fn mul_once(out: &mut [u8], input: &[u8], log_m: Self::Elem) {
+            Self::mul(out, input, &Self::prepare(log_m));
+        }
     }
 }
 

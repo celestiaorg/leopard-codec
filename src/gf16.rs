@@ -85,6 +85,29 @@ impl Field for Gf16 {
     fn mul(out: &mut [u8], input: &[u8], m: &Self::Mul) {
         mul_with(out, input, m, |out, product| *out = product);
     }
+
+    /// Bit-sliced: needs only the 16 products of the basis elements, cheaper than
+    /// building the byte tables for a single shard.
+    fn mul_once(out: &mut [u8], input: &[u8], log_m: u16) {
+        let tables = &*TABLES;
+        let products: [[u8; 2]; BITS] =
+            array::from_fn(|bit| mul_log(&tables.log, &tables.exp, 1 << bit, log_m).to_le_bytes());
+        for (out, input) in out.chunks_exact_mut(64).zip(input.chunks_exact(64)) {
+            let (lo, hi) = out.split_at_mut(32);
+            lo.fill(0);
+            hi.fill(0);
+            for (half, products) in products.chunks_exact(8).enumerate() {
+                let input = &input[half * 32..][..32];
+                for (bit, &[p_lo, p_hi]) in products.iter().enumerate() {
+                    for ((lo, hi), &input) in lo.iter_mut().zip(hi.iter_mut()).zip(input) {
+                        let set = 0u8.wrapping_sub((input >> bit) & 1);
+                        *lo ^= p_lo & set;
+                        *hi ^= p_hi & set;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Applies `op` to each byte of `out` and the matching byte of the products of
