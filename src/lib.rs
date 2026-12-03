@@ -338,7 +338,7 @@ fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, 
 
     for i in 0..parity_shards {
         if !empty_shards_mask[i + data_shards] {
-            F::mul(work[i], shards[i + data_shards], &F::prepare(err_locs[i]));
+            F::mul_once(work[i], shards[i + data_shards], err_locs[i]);
         } else {
             work[i].fill(0);
         }
@@ -350,7 +350,7 @@ fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, 
     // work <- original data
     for i in 0..data_shards {
         if !empty_shards_mask[i] {
-            F::mul(work[m + i], shards[i], &F::prepare(err_locs[m + i]))
+            F::mul_once(work[m + i], shards[i], err_locs[m + i])
         } else {
             work[m + i].fill(0);
         }
@@ -402,18 +402,14 @@ fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, 
 
         if i >= data_shards {
             // parity shard
-            F::mul(
+            F::mul_once(
                 shard,
                 work[i - data_shards],
-                &F::prepare(F::sub_mod(F::MODULUS, err_locs[i - data_shards])),
+                F::sub_mod(F::MODULUS, err_locs[i - data_shards]),
             );
         } else {
             // data shard
-            F::mul(
-                shard,
-                work[i + m],
-                &F::prepare(F::sub_mod(F::MODULUS, err_locs[i + m])),
-            );
+            F::mul_once(shard, work[i + m], F::sub_mod(F::MODULUS, err_locs[i + m]));
         }
     }
 }
@@ -523,6 +519,10 @@ trait Field {
     fn mul_add(x: &mut [u8], y: &[u8], m: &Self::Mul);
     /// out[] = input[] * m
     fn mul(out: &mut [u8], input: &[u8], m: &Self::Mul);
+    /// out[] = input[] * exp(log_m), for a multiplier used only once.
+    fn mul_once(out: &mut [u8], input: &[u8], log_m: Self::Elem) {
+        Self::mul(out, input, &Self::prepare(log_m));
+    }
 }
 
 /// The multiplier of a butterfly, `None` if it is exp(MODULUS), which means only xor.
