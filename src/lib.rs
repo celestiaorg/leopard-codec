@@ -331,7 +331,7 @@ fn check_params(total_shards: usize, data_shards: usize, order: usize) -> Result
 
 /// Leopard requires `ceil_pow2(parity_shards) + data_shards` to not exceed the order
 /// of the field: the encoder indexes the fft skew table up to that bound and the decoder
-/// works on `ceil_pow2(m + data_shards)` rows with order-sized error locators.
+/// works on `ceil_pow2(m + data_shards)` rows, which must fit in the field.
 fn is_encode_buf_overflow(data_shards: usize, parity_shards: usize, order: usize) -> bool {
     ceil_pow2(parity_shards) + data_shards > order
 }
@@ -368,12 +368,6 @@ pub fn reconstruct(shards: &mut [impl AsMut<Vec<u8>>], data_shards: usize) -> Re
 fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, shard_size: usize) {
     let parity_shards = shards.len() - data_shards;
 
-    // TODO: errorbitfields for avoiding unnecessary fft steps
-    // orig:
-    // Use only if we are missing less than 1/4 parity,
-    // And we are restoring a significant amount of data.
-    // useBits := r.totalShards-numberPresent <= r.parityShards/4 && shardSize*r.totalShards >= 64<<10
-
     let m = ceil_pow2(parity_shards);
     let n = ceil_pow2(m + data_shards);
 
@@ -384,89 +378,42 @@ fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, 
         shard.resize(shard_size, 0);
     }
 
-    let one = F::Elem::from(1);
-    let mut err_locs = vec![F::Elem::default(); n];
+    // work rows: [parity, padded to m] [data] [padding to n]
+    // the shard of row `i`, `None` for padding
+    let shard_of_row = |i: usize| match i.checked_sub(m) {
+        None => (i < parity_shards).then_some(data_shards + i),
+        Some(i) => (i < data_shards).then_some(i),
+    };
+    // rows which are zero in work: missing shards and padding
+    let zero: Vec<bool> = (0..n)
+        .map(|i| shard_of_row(i).map_or(true, |s| empty_shards_mask[s]))
+        .collect();
+    // rows which are reconstructed: missing shards
+    let needed: Vec<bool> = (0..n)
+        .map(|i| shard_of_row(i).is_some_and(|s| empty_shards_mask[s]))
+        .collect();
 
-    for (&is_empty, err_loc) in empty_shards_mask
-        .iter()
-        .skip(data_shards)
-        .zip(err_locs.iter_mut())
-    {
-        if is_empty {
-            *err_loc = one;
-        }
-    }
-
-    for err in &mut err_locs[parity_shards..m] {
-        *err = one;
-    }
-
-    for (&is_empty, err_loc) in empty_shards_mask
-        .iter()
-        .take(data_shards)
-        .zip(err_locs[m..].iter_mut())
-    {
-        if is_empty {
-            *err_loc = one;
-        }
-    }
+    // erasures, the padding up to m counts as erased
+    let mut err_locs: Vec<F::Elem> = (0..n)
+        .map(|i| F::Elem::from((i < m + data_shards && zero[i]) as u8))
+        .collect();
 
     // TODO: No inversion...
 
-    // Evaluate error locator polynomial: FWHT, multiply by log_walsh, FWHT, all of
-    // ORDER size. Only the first n values are used. The input is zero from n on, so
-    // the first FWHT repeats with period n, and the first n values of the second one
-    // only depend on the sums of its inputs which are equal modulo n.
-    fwht::<F>(&mut err_locs, n, m + data_shards);
-
-    let mut log_walsh = F::log_walsh().chunks_exact(n);
-    let mut folded = log_walsh.next().unwrap().to_vec();
-    for chunk in log_walsh {
-        for (folded, &log_walsh) in folded.iter_mut().zip(chunk) {
-            *folded = F::add_mod(*folded, log_walsh);
-        }
-    }
-    for (err, log_walsh) in err_locs.iter_mut().zip(folded) {
-        *err = F::mul_mod(*err, log_walsh);
-    }
-
-    fwht::<F>(&mut err_locs, n, n);
+    eval_error_locator::<F>(&mut err_locs, m + data_shards);
 
     let mut work_mem = vec![0u8; shard_size * n];
     let mut work: Vec<_> = work_mem.chunks_exact_mut(shard_size).collect();
 
-    for i in 0..parity_shards {
-        if !empty_shards_mask[i + data_shards] {
-            F::mul(work[i], shards[i + data_shards], &F::prepare(err_locs[i]));
-        } else {
-            work[i].fill(0);
+    // work <- present shards times the error locator, other rows stay zero
+    for (i, work) in work.iter_mut().enumerate() {
+        if let Some(s) = shard_of_row(i).filter(|&s| !empty_shards_mask[s]) {
+            F::mul(work, shards[s], &F::prepare(err_locs[i]));
         }
-    }
-    for work in work.iter_mut().take(m).skip(parity_shards) {
-        work.fill(0);
-    }
-
-    // work <- original data
-    for i in 0..data_shards {
-        if !empty_shards_mask[i] {
-            F::mul(work[m + i], shards[i], &F::prepare(err_locs[m + i]))
-        } else {
-            work[m + i].fill(0);
-        }
-    }
-    for work in work.iter_mut().take(n).skip(m + data_shards) {
-        work.fill(0);
     }
 
     // work <- IFFT(work, n, 0)
-    // rows which are known to be zero, the IFFT skips butterflies of only zeros
-    let mut zero: Vec<bool> = (0..n)
-        .map(|i| match i.checked_sub(m) {
-            None => i >= parity_shards || empty_shards_mask[i + data_shards],
-            Some(i) => i >= data_shards || empty_shards_mask[i],
-        })
-        .collect();
-    ifft_dit_decoder::<F>(m + data_shards, &mut work, n, F::fft_skew(), &mut zero);
+    ifft_dit_decoder::<F>(m + data_shards, &mut work, n, F::fft_skew(), zero);
 
     // work <- FormalDerivative(work, n)
     for i in 1..n {
@@ -479,42 +426,42 @@ fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, 
     }
 
     // work <- FFT(work, n, 0) truncated to m + dataShards
-    // only the rows of missing shards are needed
-    let needed: Vec<bool> = (0..n)
-        .map(|i| match i.checked_sub(m) {
-            None => i < parity_shards && empty_shards_mask[i + data_shards],
-            Some(i) => i < data_shards && empty_shards_mask[i],
-        })
-        .collect();
     fft_dit::<F>(&mut work, m + data_shards, n, F::fft_skew(), Some(&needed));
 
     // Reveal erasures
     //
     //  Original = -ErrLocator * FFT( Derivative( IFFT( ErrLocator * ReceivedData ) ) )
-    //  mul_mem(x, y, log_m, ) equals x[] = y[] * log_m
-    //
-    // mem layout: [Recovery Data (Power of Two = M)] [Original Data (K)] [Zero Padding out to N]
-    for (i, shard) in shards.iter_mut().enumerate() {
-        if !empty_shards_mask[i] {
-            continue;
-        }
-
-        if i >= data_shards {
-            // parity shard
-            F::mul(
-                shard,
-                work[i - data_shards],
-                &F::prepare(F::sub_mod(F::MODULUS, err_locs[i - data_shards])),
-            );
-        } else {
-            // data shard
-            F::mul(
-                shard,
-                work[i + m],
-                &F::prepare(F::sub_mod(F::MODULUS, err_locs[i + m])),
-            );
+    for (i, work) in work.iter().enumerate() {
+        if needed[i] {
+            let s = shard_of_row(i).unwrap();
+            let err_loc = F::prepare(F::sub_mod(F::MODULUS, err_locs[i]));
+            F::mul(shards[s], work, &err_loc);
         }
     }
+}
+
+/// Evaluates the error locator polynomial in place on the `n = err_locs.len()` points
+/// of the decoder, from the erasures `err_locs`, which are zero from `mtrunc` on.
+///
+/// Equivalent to FWHT_N(log_walsh · FWHT_N(e)) truncated to n, for the field order N:
+/// e is zero from n on, so FWHT_N(e) has period n and log_walsh can be folded mod n.
+fn eval_error_locator<F: Field>(err_locs: &mut [F::Elem], mtrunc: usize) {
+    let n = err_locs.len();
+    debug_assert!(n.is_power_of_two() && n <= F::ORDER);
+
+    fwht::<F>(err_locs, n, mtrunc);
+
+    let mut folded = vec![F::Elem::default(); n];
+    for chunk in F::log_walsh().chunks_exact(n) {
+        for (f, &l) in folded.iter_mut().zip(chunk) {
+            *f = F::add_mod(*f, l);
+        }
+    }
+    for (err, f) in err_locs.iter_mut().zip(folded) {
+        *err = F::mul_mod(*err, f);
+    }
+
+    fwht::<F>(err_locs, n, n);
 }
 
 fn shard_size(shards: &[impl AsRef<[u8]>]) -> usize {
@@ -608,7 +555,8 @@ mod field {
 
         /// `ORDER - 1` elements.
         fn fft_skew() -> &'static [Self::Elem];
-        /// `ORDER` elements.
+        /// `ORDER` elements. `ORDER` is a power of two, so the decoder can fold it
+        /// modulo its smaller number of rows.
         fn log_walsh() -> &'static [Self::Elem];
 
         /// z = x + y (mod MODULUS), can return MODULUS
@@ -621,6 +569,10 @@ mod field {
         /// A multiplier prepared for multiplying many shards.
         type Mul;
         /// Prepares multiplying by exp(log_m).
+        ///
+        /// `log_m` may be `MODULUS`, from the partial reductions of `add_mod` and
+        /// `sub_mod`, and must then give the same as 0: multiplying by one.
+        /// (The ffts treat a skew of `MODULUS` as zero, see `butterfly`.)
         fn prepare(log_m: Self::Elem) -> Self::Mul;
         /// x[] ^= y[] * m, for slices of the same length, a multiple of 64 bytes
         fn mul_add(x: &mut [u8], y: &[u8], m: &Self::Mul);
@@ -831,12 +783,15 @@ fn ifft_dit_encoder<F: Field>(
 }
 
 // Basic no-frills version for decoder
+//
+// `zero`: which rows of `work` are known to be zero, butterflies of only zero rows are
+// skipped. Used as scratch.
 fn ifft_dit_decoder<F: Field>(
     mtrunc: usize,
     work: &mut [&mut [u8]],
     m: usize,
     skew_lut: &[F::Elem],
-    zero: &mut [bool],
+    mut zero: Vec<bool>,
 ) {
     // Decimation in time: Unroll 2 layers at a time
     let mut dist = 1;
@@ -913,6 +868,8 @@ fn ifft_dit2<F: Field>(x: &mut [u8], y: &mut [u8], m: &Option<F::Mul>) {
 // In-place FFT for encoder and decoder
 //
 // `needed`: if given, which rows of the output are used, others may be left unfinished.
+// Butterflies only change their own rows, and later layers only read a subset of them,
+// so a group of rows none of which are needed is skipped.
 fn fft_dit<F: Field>(
     work: &mut [&mut [u8]],
     mtrunc: usize,
@@ -920,8 +877,8 @@ fn fft_dit<F: Field>(
     skew_lut: &[F::Elem],
     needed: Option<&[bool]>,
 ) {
-    // Butterflies only change their own rows, and later layers only read a subset of them.
-    let skip = |rows: std::ops::Range<usize>| needed.is_some_and(|n| !n[rows].contains(&true));
+    let skip =
+        |rows: std::ops::Range<usize>| needed.is_some_and(|needed| !needed[rows].contains(&true));
 
     // Decimation in time: Unroll 2 layers at a time
     let mut dist4 = m;
