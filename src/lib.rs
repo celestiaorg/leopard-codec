@@ -631,7 +631,7 @@ impl Field for Gf8 {
     type Mul = [u8; BITS];
 
     fn prepare(log_m: u8) -> Self::Mul {
-        std::array::from_fn(|bit| lut::MUL[log_m as usize][1 << bit])
+        std::array::from_fn(|bit| mul_log(1 << bit, log_m))
     }
 
     fn mul_add(x: &mut [u8], y: &[u8], m: &Self::Mul) {
