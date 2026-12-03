@@ -65,6 +65,26 @@ impl Field for Gf16 {
         mul_with(x, y, &m.bytes, |x, product| *x ^= product);
     }
 
+    fn fft2(x: &mut [u8], y: &mut [u8], m: &Self::Mul) {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: avx2 is available
+            return unsafe { crate::x86::gf16_butterfly::<true>(x, y, &m.shuffle) };
+        }
+        Self::mul_add(x, y, m);
+        crate::slice_xor(x, y);
+    }
+
+    fn ifft2(x: &mut [u8], y: &mut [u8], m: &Self::Mul) {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: avx2 is available
+            return unsafe { crate::x86::gf16_butterfly::<false>(x, y, &m.shuffle) };
+        }
+        crate::slice_xor(x, y);
+        Self::mul_add(x, y, m);
+    }
+
     fn mul(out: &mut [u8], input: &[u8], m: &Self::Mul) {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") {
@@ -322,6 +342,20 @@ mod tests {
             got.fill(0);
             mul_bitsliced(&mut got, &y, log_m);
             assert_eq!(got, expected, "mul_bitsliced {log_m}");
+
+            let (mut gx, mut gy) = (x.clone(), y.clone());
+            Gf16::fft2(&mut gx, &mut gy, &m);
+            let mut fx = x.clone();
+            mul_with(&mut fx, &y, &m.bytes, |x, p| *x ^= p);
+            let fy: Vec<u8> = y.iter().zip(&fx).map(|(y, x)| y ^ x).collect();
+            assert_eq!((&gx, &gy), (&fx, &fy), "fft2 {log_m}");
+
+            let (mut gx, mut gy) = (x.clone(), y.clone());
+            Gf16::ifft2(&mut gx, &mut gy, &m);
+            let iy: Vec<u8> = y.iter().zip(&x).map(|(y, x)| y ^ x).collect();
+            let mut ix = x.clone();
+            mul_with(&mut ix, &iy, &m.bytes, |x, p| *x ^= p);
+            assert_eq!((&gx, &gy), (&ix, &iy), "ifft2 {log_m}");
         }
     }
 }
