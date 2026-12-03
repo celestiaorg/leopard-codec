@@ -32,20 +32,34 @@ mod lut;
 pub mod bench_internals {
     use super::{Field, Gf16, Gf8};
 
-    pub fn gf8_mul(out: &mut [u8], input: &[u8], log_m: u8) {
-        Gf8::mul(out, input, &Gf8::prepare(log_m))
+    // The multiplying kernels take slices of the same length, a multiple of 64 bytes, and
+    // a multiplier prepared once, as the FFT prepares one per group of butterflies.
+
+    pub type Gf8Mul = <Gf8 as Field>::Mul;
+    pub type Gf16Mul = <Gf16 as Field>::Mul;
+
+    pub fn gf8_prepare(log_m: u8) -> Gf8Mul {
+        Gf8::prepare(log_m)
     }
 
-    pub fn gf8_mul_add(x: &mut [u8], y: &[u8], log_m: u8) {
-        Gf8::mul_add(x, y, &Gf8::prepare(log_m))
+    pub fn gf8_mul(out: &mut [u8], input: &[u8], m: &Gf8Mul) {
+        Gf8::mul(out, input, m)
     }
 
-    pub fn gf16_mul(out: &mut [u8], input: &[u8], log_m: u16) {
-        Gf16::mul(out, input, &Gf16::prepare(log_m))
+    pub fn gf8_mul_add(x: &mut [u8], y: &[u8], m: &Gf8Mul) {
+        Gf8::mul_add(x, y, m)
     }
 
-    pub fn gf16_mul_add(x: &mut [u8], y: &[u8], log_m: u16) {
-        Gf16::mul_add(x, y, &Gf16::prepare(log_m))
+    pub fn gf16_prepare(log_m: u16) -> Gf16Mul {
+        Gf16::prepare(log_m)
+    }
+
+    pub fn gf16_mul(out: &mut [u8], input: &[u8], m: &Gf16Mul) {
+        Gf16::mul(out, input, m)
+    }
+
+    pub fn gf16_mul_add(x: &mut [u8], y: &[u8], m: &Gf16Mul) {
+        Gf16::mul_add(x, y, m)
     }
 
     pub fn slice_xor(input: &[u8], output: &mut [u8]) {
