@@ -535,23 +535,40 @@ impl Field for Gf8 {
         (a as usize * b as usize % MODULUS as usize) as u8
     }
 
-    type Mul = &'static [u8; ORDER];
+    /// Products of the basis elements `1 << bit`: multiplying by a constant is linear
+    /// over GF(2), so a product is the xor of the products of the set bits.
+    type Mul = [u8; BITS];
 
     fn prepare(log_m: u8) -> Self::Mul {
-        &lut::MUL[log_m as usize]
+        std::array::from_fn(|bit| lut::MUL[log_m as usize][1 << bit])
     }
 
     fn mul_add(x: &mut [u8], y: &[u8], m: &Self::Mul) {
-        for (x, &y) in x.iter_mut().zip(y.iter()) {
-            *x ^= m[y as usize];
+        for (x, y) in x.chunks_exact_mut(64).zip(y.chunks_exact(64)) {
+            let product = bitsliced_mul(y.try_into().unwrap(), m);
+            for (x, p) in x.iter_mut().zip(product) {
+                *x ^= p;
+            }
         }
     }
 
     fn mul(out: &mut [u8], input: &[u8], m: &Self::Mul) {
-        for (out, &input) in out.iter_mut().zip(input.iter()) {
-            *out = m[input as usize];
+        for (out, input) in out.chunks_exact_mut(64).zip(input.chunks_exact(64)) {
+            out.copy_from_slice(&bitsliced_mul(input.try_into().unwrap(), m));
         }
     }
+}
+
+/// Multiplies 64 elements without lookups, so that it vectorizes.
+#[inline(always)]
+fn bitsliced_mul(input: &[u8; 64], products: &[u8; BITS]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    for (bit, &product) in products.iter().enumerate() {
+        for (out, &input) in out.iter_mut().zip(input) {
+            *out ^= product & 0u8.wrapping_sub((input >> bit) & 1);
+        }
+    }
+    out
 }
 
 // Decimation in time (DIT) Fast Walsh-Hadamard Transform
