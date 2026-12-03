@@ -68,6 +68,14 @@ pub(crate) fn gf8_butterfly_gfni<const FFT: bool>(x: &mut [u8], y: &mut [u8], a:
     gf8_butterfly_loop::<FFT>(x, y, |v| _mm256_gf2p8affine_epi64_epi8::<0>(v, a));
 }
 
+/// `output[] ^= input[]`, the plain loop compiled with avx2.
+#[target_feature(enable = "avx2")]
+pub(crate) fn xor(input: &[u8], output: &mut [u8]) {
+    for (out, inp) in output.iter_mut().zip(input) {
+        *out ^= inp;
+    }
+}
+
 /// The bit matrix for `vgf2p8affineqb` of the linear map with these images of the
 /// bits `1 << k`: row `i` (byte `7 - i`) has bit `k` set if image `k` has bit `i`.
 pub(crate) fn bit_matrix(images: [u8; 8]) -> u64 {

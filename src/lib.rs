@@ -1083,6 +1083,11 @@ fn slices_xor<'a>(output: &mut [&mut [u8]], input: impl Iterator<Item = &'a [u8]
 }
 
 fn slice_xor(input: &[u8], output: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: avx2 is available
+        return unsafe { x86::xor(input, output) };
+    }
     for (out, inp) in output.iter_mut().zip(input) {
         *out ^= inp;
     }
