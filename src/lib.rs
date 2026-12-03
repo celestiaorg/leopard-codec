@@ -31,22 +31,22 @@ pub mod bench_internals {
 
     /// 8-bit field: `out[] = input[] * exp(log_m)`
     pub fn gf8_mul(out: &mut [u8], input: &[u8], log_m: u8) {
-        Gf8::mul(out, input, log_m)
+        Gf8::mul(out, input, &Gf8::prepare(log_m))
     }
 
     /// 8-bit field: `x[] ^= y[] * exp(log_m)`
     pub fn gf8_mul_add(x: &mut [u8], y: &[u8], log_m: u8) {
-        Gf8::mul_add(x, y, log_m)
+        Gf8::mul_add(x, y, &Gf8::prepare(log_m))
     }
 
     /// 16-bit field: `out[] = input[] * exp(log_m)`
     pub fn gf16_mul(out: &mut [u8], input: &[u8], log_m: u16) {
-        Gf16::mul(out, input, log_m)
+        Gf16::mul(out, input, &Gf16::prepare(log_m))
     }
 
     /// 16-bit field: `x[] ^= y[] * exp(log_m)`
     pub fn gf16_mul_add(x: &mut [u8], y: &[u8], log_m: u16) {
-        Gf16::mul_add(x, y, log_m)
+        Gf16::mul_add(x, y, &Gf16::prepare(log_m))
     }
 
     /// `output[] ^= input[]`
@@ -332,7 +332,7 @@ fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, 
 
     for i in 0..parity_shards {
         if !empty_shards_mask[i + data_shards] {
-            F::mul(work[i], shards[i + data_shards], err_locs[i]);
+            F::mul(work[i], shards[i + data_shards], &F::prepare(err_locs[i]));
         } else {
             work[i].fill(0);
         }
@@ -344,7 +344,7 @@ fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, 
     // work <- original data
     for i in 0..data_shards {
         if !empty_shards_mask[i] {
-            F::mul(work[m + i], shards[i], err_locs[m + i])
+            F::mul(work[m + i], shards[i], &F::prepare(err_locs[m + i]))
         } else {
             work[m + i].fill(0);
         }
@@ -385,11 +385,15 @@ fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, 
             F::mul(
                 shard,
                 work[i - data_shards],
-                F::sub_mod(F::MODULUS, err_locs[i - data_shards]),
+                &F::prepare(F::sub_mod(F::MODULUS, err_locs[i - data_shards])),
             );
         } else {
             // data shard
-            F::mul(shard, work[i + m], F::sub_mod(F::MODULUS, err_locs[i + m]));
+            F::mul(
+                shard,
+                work[i + m],
+                &F::prepare(F::sub_mod(F::MODULUS, err_locs[i + m])),
+            );
         }
     }
 }
@@ -493,10 +497,19 @@ trait Field {
     /// z = x * y (mod MODULUS)
     fn mul_mod(a: Self::Elem, b: Self::Elem) -> Self::Elem;
 
-    /// x[] ^= y[] * exp(log_m)
-    fn mul_add(x: &mut [u8], y: &[u8], log_m: Self::Elem);
-    /// out[] = input[] * exp(log_m)
-    fn mul(out: &mut [u8], input: &[u8], log_m: Self::Elem);
+    /// A multiplier prepared for multiplying many shards.
+    type Mul;
+    /// Prepares multiplying by exp(log_m).
+    fn prepare(log_m: Self::Elem) -> Self::Mul;
+    /// x[] ^= y[] * m
+    fn mul_add(x: &mut [u8], y: &[u8], m: &Self::Mul);
+    /// out[] = input[] * m
+    fn mul(out: &mut [u8], input: &[u8], m: &Self::Mul);
+}
+
+/// The multiplier of a butterfly, `None` if it is exp(MODULUS), which means only xor.
+fn butterfly<F: Field>(log_m: F::Elem) -> Option<F::Mul> {
+    (log_m != F::MODULUS).then(|| F::prepare(log_m))
 }
 
 /// 8-bit field, each byte of a shard is an element.
@@ -528,16 +541,21 @@ impl Field for Gf8 {
         (a as usize * b as usize % MODULUS as usize) as u8
     }
 
-    fn mul_add(x: &mut [u8], y: &[u8], log_m: u8) {
-        x.iter_mut().zip(y.iter()).for_each(|(x, y)| {
-            *x ^= lut::mul(*y, log_m);
-        })
+    type Mul = &'static [u8; ORDER];
+
+    fn prepare(log_m: u8) -> Self::Mul {
+        &lut::MUL[log_m as usize]
     }
 
-    fn mul(out: &mut [u8], input: &[u8], log_m: u8) {
-        let mul_lut = lut::MUL[log_m as usize];
+    fn mul_add(x: &mut [u8], y: &[u8], m: &Self::Mul) {
+        for (x, &y) in x.iter_mut().zip(y.iter()) {
+            *x ^= m[y as usize];
+        }
+    }
+
+    fn mul(out: &mut [u8], input: &[u8], m: &Self::Mul) {
         for (out, &input) in out.iter_mut().zip(input.iter()) {
-            *out = mul_lut[input as usize];
+            *out = m[input as usize];
         }
     }
 }
@@ -636,14 +654,14 @@ fn ifft_dit_encoder<F: Field>(
     while dist4 <= m {
         for r in (0..mtrunc).step_by(dist4) {
             let iend = r + dist;
-            let log_m01 = skew_lut[iend];
-            let log_m02 = skew_lut[iend + dist];
-            let log_m23 = skew_lut[iend + dist * 2];
+            let m01 = butterfly::<F>(skew_lut[iend]);
+            let m02 = butterfly::<F>(skew_lut[iend + dist]);
+            let m23 = butterfly::<F>(skew_lut[iend + dist * 2]);
 
             // For each set of dist elements:
             // NOTE: this is compatible with klauspost/reedsolomon but diverages from catid/leopard
             for i in r..iend {
-                ifft_dit4::<F>(&mut work[i..], dist, log_m01, log_m23, log_m02);
+                ifft_dit4::<F>(&mut work[i..], dist, &m01, &m23, &m02);
             }
         }
 
@@ -660,16 +678,14 @@ fn ifft_dit_encoder<F: Field>(
         // assume that dist = m / 2
         debug_assert_eq!(dist * 2, m);
 
-        let log_m = skew_lut[dist];
-
-        if log_m == F::MODULUS {
-            let (input, output) = work.split_at_mut(dist);
-            slices_xor(&mut output[..dist], input.iter_mut().map(|elem| &**elem));
-        } else {
+        if let Some(m) = butterfly::<F>(skew_lut[dist]) {
             let (x, y) = work.split_at_mut(dist);
             for i in 0..dist {
-                ifft_dit2::<F>(x[i], y[i], log_m);
+                ifft_dit2::<F>(x[i], y[i], &m);
             }
+        } else {
+            let (input, output) = work.split_at_mut(dist);
+            slices_xor(&mut output[..dist], input.iter_mut().map(|elem| &**elem));
         }
     }
     // orig:
@@ -700,13 +716,13 @@ fn ifft_dit_decoder<F: Field>(
         // For each set of dist*4 elements:
         for r in (0..mtrunc).step_by(dist4) {
             let iend = r + dist;
-            let log_m01 = skew_lut[iend - 1];
-            let log_m02 = skew_lut[iend + dist - 1];
-            let log_m23 = skew_lut[iend + 2 * dist - 1];
+            let m01 = butterfly::<F>(skew_lut[iend - 1]);
+            let m02 = butterfly::<F>(skew_lut[iend + dist - 1]);
+            let m23 = butterfly::<F>(skew_lut[iend + 2 * dist - 1]);
 
             // For each set of dist elements:
             for i in r..iend {
-                ifft_dit4::<F>(&mut work[i..], dist, log_m01, log_m23, log_m02);
+                ifft_dit4::<F>(&mut work[i..], dist, &m01, &m23, &m02);
             }
         }
 
@@ -719,16 +735,14 @@ fn ifft_dit_decoder<F: Field>(
         // Assuming that dist = m / 2
         debug_assert_eq!(2 * dist, m);
 
-        let log_m = skew_lut[dist - 1];
-
-        if log_m == F::MODULUS {
-            let (input, output) = work.split_at_mut(dist);
-            slices_xor(&mut output[..dist], input.iter_mut().map(|elem| &**elem));
-        } else {
+        if let Some(m) = butterfly::<F>(skew_lut[dist - 1]) {
             let (x, y) = work.split_at_mut(dist);
             for i in 0..dist {
-                ifft_dit2::<F>(x[i], y[i], log_m)
+                ifft_dit2::<F>(x[i], y[i], &m)
             }
+        } else {
+            let (input, output) = work.split_at_mut(dist);
+            slices_xor(&mut output[..dist], input.iter_mut().map(|elem| &**elem));
         }
     }
 }
@@ -736,9 +750,9 @@ fn ifft_dit_decoder<F: Field>(
 fn ifft_dit4<F: Field>(
     work: &mut [&mut [u8]],
     dist: usize,
-    log_m01: F::Elem,
-    log_m23: F::Elem,
-    log_m02: F::Elem,
+    m01: &Option<F::Mul>,
+    m23: &Option<F::Mul>,
+    m02: &Option<F::Mul>,
 ) {
     if work[0].is_empty() {
         return;
@@ -752,31 +766,31 @@ fn ifft_dit4<F: Field>(
     let (dist2, dist3) = dist2.split_at_mut(dist);
 
     // First layer:
-    if log_m01 == F::MODULUS {
-        slice_xor(&*dist0[0], dist1[0]);
+    if let Some(m) = m01 {
+        ifft_dit2::<F>(dist0[0], dist1[0], m);
     } else {
-        ifft_dit2::<F>(dist0[0], dist1[0], log_m01);
+        slice_xor(&*dist0[0], dist1[0]);
     }
 
-    if log_m23 == F::MODULUS {
-        slice_xor(&*dist2[0], dist3[0]);
+    if let Some(m) = m23 {
+        ifft_dit2::<F>(dist2[0], dist3[0], m);
     } else {
-        ifft_dit2::<F>(dist2[0], dist3[0], log_m23);
+        slice_xor(&*dist2[0], dist3[0]);
     }
 
     // Second layer:
-    if log_m02 == F::MODULUS {
+    if let Some(m) = m02 {
+        ifft_dit2::<F>(dist0[0], dist2[0], m);
+        ifft_dit2::<F>(dist1[0], dist3[0], m);
+    } else {
         slice_xor(&*dist0[0], dist2[0]);
         slice_xor(&*dist1[0], dist3[0]);
-    } else {
-        ifft_dit2::<F>(dist0[0], dist2[0], log_m02);
-        ifft_dit2::<F>(dist1[0], dist3[0], log_m02);
     }
 }
 
-fn ifft_dit2<F: Field>(x: &mut [u8], y: &mut [u8], log_m: F::Elem) {
+fn ifft_dit2<F: Field>(x: &mut [u8], y: &mut [u8], m: &F::Mul) {
     slice_xor(&*x, y);
-    F::mul_add(x, y, log_m);
+    F::mul_add(x, y, m);
 }
 
 // In-place FFT for encoder and decoder
@@ -789,13 +803,13 @@ fn fft_dit<F: Field>(work: &mut [&mut [u8]], mtrunc: usize, m: usize, skew_lut: 
         // For each set of dist*4 elements:
         for r in (0..mtrunc).step_by(dist4) {
             let iend = r + dist;
-            let log_m01 = skew_lut[iend - 1];
-            let log_m02 = skew_lut[iend + dist - 1];
-            let log_m23 = skew_lut[iend + 2 * dist - 1];
+            let m01 = butterfly::<F>(skew_lut[iend - 1]);
+            let m02 = butterfly::<F>(skew_lut[iend + dist - 1]);
+            let m23 = butterfly::<F>(skew_lut[iend + 2 * dist - 1]);
 
             // For each set of dist elements:
             for i in r..iend {
-                fft_dit4::<F>(&mut work[i..], dist, log_m01, log_m23, log_m02);
+                fft_dit4::<F>(&mut work[i..], dist, &m01, &m23, &m02);
             }
         }
 
@@ -806,13 +820,12 @@ fn fft_dit<F: Field>(work: &mut [&mut [u8]], mtrunc: usize, m: usize, skew_lut: 
     // If there is one layer left:
     if dist4 == 2 {
         for r in (0..mtrunc).step_by(2) {
-            let log_m = skew_lut[r];
             let (x, y) = work.split_at_mut(r + 1);
 
-            if log_m == F::MODULUS {
-                slice_xor(&*x[r], y[0]);
+            if let Some(m) = butterfly::<F>(skew_lut[r]) {
+                fft_dit2::<F>(x[r], y[0], &m);
             } else {
-                fft_dit2::<F>(x[r], y[0], log_m);
+                slice_xor(&*x[r], y[0]);
             }
         }
     }
@@ -822,9 +835,9 @@ fn fft_dit<F: Field>(work: &mut [&mut [u8]], mtrunc: usize, m: usize, skew_lut: 
 fn fft_dit4<F: Field>(
     work: &mut [&mut [u8]],
     dist: usize,
-    log_m01: F::Elem,
-    log_m23: F::Elem,
-    log_m02: F::Elem,
+    m01: &Option<F::Mul>,
+    m23: &Option<F::Mul>,
+    m02: &Option<F::Mul>,
 ) {
     if work[0].is_empty() {
         return;
@@ -839,35 +852,35 @@ fn fft_dit4<F: Field>(
     let (dist2, dist3) = dist2.split_at_mut(dist);
 
     // First layer:
-    if log_m02 == F::MODULUS {
+    if let Some(m) = m02 {
+        fft_dit2::<F>(dist0[0], dist2[0], m);
+        fft_dit2::<F>(dist1[0], dist3[0], m);
+    } else {
         slice_xor(&*dist0[0], dist2[0]);
         slice_xor(&*dist1[0], dist3[0]);
-    } else {
-        fft_dit2::<F>(dist0[0], dist2[0], log_m02);
-        fft_dit2::<F>(dist1[0], dist3[0], log_m02);
     }
 
     // Second layer:
-    if log_m01 == F::MODULUS {
-        slice_xor(&*dist0[0], dist1[0]);
+    if let Some(m) = m01 {
+        fft_dit2::<F>(dist0[0], dist1[0], m);
     } else {
-        fft_dit2::<F>(dist0[0], dist1[0], log_m01);
+        slice_xor(&*dist0[0], dist1[0]);
     }
 
-    if log_m23 == F::MODULUS {
-        slice_xor(&*dist2[0], dist3[0]);
+    if let Some(m) = m23 {
+        fft_dit2::<F>(dist2[0], dist3[0], m);
     } else {
-        fft_dit2::<F>(dist2[0], dist3[0], log_m23);
+        slice_xor(&*dist2[0], dist3[0]);
     }
 }
 
 // 2-way butterfly forward
-fn fft_dit2<F: Field>(x: &mut [u8], y: &mut [u8], log_m: F::Elem) {
+fn fft_dit2<F: Field>(x: &mut [u8], y: &mut [u8], m: &F::Mul) {
     if x.is_empty() {
         return;
     }
 
-    F::mul_add(x, y, log_m);
+    F::mul_add(x, y, m);
     slice_xor(&*x, y);
 }
 

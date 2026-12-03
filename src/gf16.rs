@@ -48,19 +48,23 @@ impl Field for Gf16 {
         (a as u32 * b as u32 % MODULUS as u32) as u16
     }
 
-    fn mul_add(x: &mut [u8], y: &[u8], log_m: u16) {
-        mul_with(x, y, log_m, |x, product| *x ^= product);
+    type Mul = [[u16; 256]; 2];
+
+    fn prepare(log_m: u16) -> Self::Mul {
+        byte_tables(log_m)
     }
 
-    fn mul(out: &mut [u8], input: &[u8], log_m: u16) {
-        mul_with(out, input, log_m, |out, product| *out = product);
+    fn mul_add(x: &mut [u8], y: &[u8], m: &Self::Mul) {
+        mul_with(x, y, m, |x, product| *x ^= product);
+    }
+
+    fn mul(out: &mut [u8], input: &[u8], m: &Self::Mul) {
+        mul_with(out, input, m, |out, product| *out = product);
     }
 }
 
-/// Applies `op` to each byte of `out` and the matching byte of `input[] * exp(log_m)`.
-fn mul_with(out: &mut [u8], input: &[u8], log_m: u16, op: impl Fn(&mut u8, u8)) {
-    let t = byte_tables(log_m);
-
+/// Applies `op` to each byte of `out` and the matching byte of `input[] * t`.
+fn mul_with(out: &mut [u8], input: &[u8], t: &[[u16; 256]; 2], op: impl Fn(&mut u8, u8)) {
     for (out, input) in out.chunks_exact_mut(64).zip(input.chunks_exact(64)) {
         let (out_lo, out_hi) = out.split_at_mut(32);
         let (in_lo, in_hi) = input.split_at(32);

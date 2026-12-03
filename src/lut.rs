@@ -21,12 +21,6 @@ pub fn exp(x: u8) -> u8 {
     unsafe { *EXP.get_unchecked(x as usize) }
 }
 
-#[inline]
-pub fn mul(x: u8, y: u8) -> u8 {
-    // SAFETY: it has the sizes of ORDER, so u8 must be in bounds
-    unsafe { *MUL.get_unchecked(y as usize).get_unchecked(x as usize) }
-}
-
 /// # Panics
 /// If x equals to [`MODULUS`]
 #[allow(unused)]
