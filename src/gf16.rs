@@ -202,6 +202,8 @@ fn mul_log(log: &[u16], exp: &[u16], a: u16, log_b: u16) -> u16 {
 
 #[cfg(test)]
 mod tests {
+    use rand::{rngs::StdRng, Rng, RngCore, SeedableRng};
+
     use super::*;
 
     // a * b, for b != 0
@@ -246,6 +248,47 @@ mod tests {
                     poly_mul(to_poly(a), to_poly(b)),
                     "{a} * {b}"
                 );
+            }
+        }
+    }
+
+    /// The kernels against multiplying element by element with `mul_log`, for edge
+    /// and random multipliers, over input with every byte value in both halves.
+    #[test]
+    fn kernels_match_mul_log() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut logs = vec![0, 1, 2, 0x5a5a, MODULUS - 1, MODULUS];
+        logs.extend((0..300).map(|_| rng.random::<u16>()));
+
+        let mut input = vec![0u8; 64 * 64];
+        rng.fill_bytes(&mut input);
+        for (k, chunk) in input.chunks_exact_mut(64).enumerate() {
+            for j in 0..32 {
+                chunk[j] = (k * 32 + j) as u8;
+                chunk[32 + j] = (k * 32 + j + 7) as u8;
+            }
+        }
+
+        for log_m in logs {
+            let mut expected = vec![0u8; input.len()];
+            for (out, input) in expected.chunks_exact_mut(64).zip(input.chunks_exact(64)) {
+                for i in 0..32 {
+                    let elem = u16::from_le_bytes([input[i], input[32 + i]]);
+                    let [lo, hi] = mul_log(&TABLES.log, &TABLES.exp, elem, log_m).to_le_bytes();
+                    out[i] = lo;
+                    out[32 + i] = hi;
+                }
+            }
+
+            let m = Gf16::prepare(log_m);
+            let mut out = vec![0u8; input.len()];
+            Gf16::mul(&mut out, &input, &m);
+            assert_eq!(out, expected, "log_m={log_m}");
+
+            let mut acc = vec![0x3Cu8; input.len()];
+            Gf16::mul_add(&mut acc, &input, &m);
+            for (&a, &product) in acc.iter().zip(&expected) {
+                assert_eq!(a, 0x3C ^ product, "log_m={log_m}");
             }
         }
     }

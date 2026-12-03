@@ -1341,6 +1341,28 @@ mod tests {
         assert!(shards[0] != encoded[0]);
     }
 
+    /// The kernels against multiplying element by element, for every multiplier and
+    /// every input.
+    #[test]
+    fn gf8_kernels_match_mul_log() {
+        let input: Vec<u8> = (0..=u8::MAX).collect();
+        for log_m in 0..=u8::MAX {
+            let m = Gf8::prepare(log_m);
+
+            let mut out = vec![0u8; input.len()];
+            Gf8::mul(&mut out, &input, &m);
+            for (&x, &product) in input.iter().zip(&out) {
+                assert_eq!(product, mul_log(x, log_m), "x={x} log_m={log_m}");
+            }
+
+            let mut acc = vec![0xA5u8; input.len()];
+            Gf8::mul_add(&mut acc, &input, &m);
+            for (&a, &product) in acc.iter().zip(&out) {
+                assert_eq!(a, 0xA5 ^ product, "log_m={log_m}");
+            }
+        }
+    }
+
     /// The MODULUS as a skew means multiplying by zero and needs to be handled
     /// separately, the fft only does it where this test says it can happen.
     #[test]
