@@ -2,7 +2,6 @@
 
 use std::marker::PhantomData;
 
-use bytes::{Buf, BufMut};
 use thiserror::Error;
 
 use field::Field;
@@ -33,20 +32,34 @@ mod lut;
 pub mod bench_internals {
     use super::{Field, Gf16, Gf8};
 
-    pub fn gf8_mul(out: &mut [u8], input: &[u8], log_m: u8) {
-        Gf8::mul(out, input, log_m)
+    // The multiplying kernels take slices of the same length, a multiple of 64 bytes, and
+    // a multiplier prepared once, as the FFT prepares one per group of butterflies.
+
+    pub type Gf8Mul = <Gf8 as Field>::Mul;
+    pub type Gf16Mul = <Gf16 as Field>::Mul;
+
+    pub fn gf8_prepare(log_m: u8) -> Gf8Mul {
+        Gf8::prepare(log_m)
     }
 
-    pub fn gf8_mul_add(x: &mut [u8], y: &[u8], log_m: u8) {
-        Gf8::mul_add(x, y, log_m)
+    pub fn gf8_mul(out: &mut [u8], input: &[u8], m: &Gf8Mul) {
+        Gf8::mul(out, input, m)
     }
 
-    pub fn gf16_mul(out: &mut [u8], input: &[u8], log_m: u16) {
-        Gf16::mul(out, input, log_m)
+    pub fn gf8_mul_add(x: &mut [u8], y: &[u8], m: &Gf8Mul) {
+        Gf8::mul_add(x, y, m)
     }
 
-    pub fn gf16_mul_add(x: &mut [u8], y: &[u8], log_m: u16) {
-        Gf16::mul_add(x, y, log_m)
+    pub fn gf16_prepare(log_m: u16) -> Gf16Mul {
+        Gf16::prepare(log_m)
+    }
+
+    pub fn gf16_mul(out: &mut [u8], input: &[u8], m: &Gf16Mul) {
+        Gf16::mul(out, input, m)
+    }
+
+    pub fn gf16_mul_add(x: &mut [u8], y: &[u8], m: &Gf16Mul) {
+        Gf16::mul_add(x, y, m)
     }
 
     pub fn slice_xor(input: &[u8], output: &mut [u8]) {
@@ -254,11 +267,6 @@ fn encode_inner<F: Field>(shards: &mut [&mut [u8]], data_shards: usize, shard_si
 
     let skew_lut = &F::fft_skew()[m - 1..];
 
-    // copy the input to the work table
-    for (shard, work) in shards[data_shards..].iter().zip(work.iter_mut()) {
-        work.copy_from_slice(shard);
-    }
-
     ifft_dit_encoder::<F>(
         &shards[..data_shards],
         mtrunc,
@@ -419,7 +427,7 @@ fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, 
 
     for i in 0..parity_shards {
         if !empty_shards_mask[i + data_shards] {
-            F::mul(work[i], shards[i + data_shards], err_locs[i]);
+            F::mul(work[i], shards[i + data_shards], &F::prepare(err_locs[i]));
         } else {
             work[i].fill(0);
         }
@@ -431,7 +439,7 @@ fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, 
     // work <- original data
     for i in 0..data_shards {
         if !empty_shards_mask[i] {
-            F::mul(work[m + i], shards[i], err_locs[m + i])
+            F::mul(work[m + i], shards[i], &F::prepare(err_locs[m + i]))
         } else {
             work[m + i].fill(0);
         }
@@ -472,11 +480,15 @@ fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, 
             F::mul(
                 shard,
                 work[i - data_shards],
-                F::sub_mod(F::MODULUS, err_locs[i - data_shards]),
+                &F::prepare(F::sub_mod(F::MODULUS, err_locs[i - data_shards])),
             );
         } else {
             // data shard
-            F::mul(shard, work[i + m], F::sub_mod(F::MODULUS, err_locs[i + m]));
+            F::mul(
+                shard,
+                work[i + m],
+                &F::prepare(F::sub_mod(F::MODULUS, err_locs[i + m])),
+            );
         }
     }
 }
@@ -582,11 +594,20 @@ mod field {
         /// z = x * y (mod MODULUS)
         fn mul_mod(a: Self::Elem, b: Self::Elem) -> Self::Elem;
 
-        /// x[] ^= y[] * exp(log_m)
-        fn mul_add(x: &mut [u8], y: &[u8], log_m: Self::Elem);
-        /// out[] = input[] * exp(log_m)
-        fn mul(out: &mut [u8], input: &[u8], log_m: Self::Elem);
+        /// A multiplier prepared for multiplying many shards.
+        type Mul;
+        /// Prepares multiplying by exp(log_m).
+        fn prepare(log_m: Self::Elem) -> Self::Mul;
+        /// x[] ^= y[] * m, for slices of the same length, a multiple of 64 bytes
+        fn mul_add(x: &mut [u8], y: &[u8], m: &Self::Mul);
+        /// out[] = input[] * m, for slices of the same length, a multiple of 64 bytes
+        fn mul(out: &mut [u8], input: &[u8], m: &Self::Mul);
     }
+}
+
+/// The multiplier of a butterfly, `None` if it is exp(MODULUS), which means only xor.
+fn butterfly<F: Field>(log_m: F::Elem) -> Option<F::Mul> {
+    (log_m != F::MODULUS).then(|| F::prepare(log_m))
 }
 
 /// 8-bit field, each byte of a shard is an element.
@@ -619,18 +640,42 @@ impl Field for Gf8 {
         (a as usize * b as usize % MODULUS as usize) as u8
     }
 
-    fn mul_add(x: &mut [u8], y: &[u8], log_m: u8) {
-        x.iter_mut().zip(y.iter()).for_each(|(x, y)| {
-            *x ^= lut::mul(*y, log_m);
-        })
+    /// Products of the basis elements `1 << bit`: multiplying by a constant is linear
+    /// over GF(2), so a product is the xor of the products of the set bits.
+    type Mul = [u8; BITS];
+
+    fn prepare(log_m: u8) -> Self::Mul {
+        std::array::from_fn(|bit| mul_log(1 << bit, log_m))
     }
 
-    fn mul(out: &mut [u8], input: &[u8], log_m: u8) {
-        let mul_lut = lut::MUL[log_m as usize];
-        for (out, &input) in out.iter_mut().zip(input.iter()) {
-            *out = mul_lut[input as usize];
+    fn mul_add(x: &mut [u8], y: &[u8], m: &Self::Mul) {
+        debug_assert!(x.len() == y.len() && x.len() % 64 == 0);
+        for (x, y) in x.chunks_exact_mut(64).zip(y.chunks_exact(64)) {
+            let product = bitsliced_mul(y.try_into().unwrap(), m);
+            for (x, p) in x.iter_mut().zip(product) {
+                *x ^= p;
+            }
         }
     }
+
+    fn mul(out: &mut [u8], input: &[u8], m: &Self::Mul) {
+        debug_assert!(out.len() == input.len() && out.len() % 64 == 0);
+        for (out, input) in out.chunks_exact_mut(64).zip(input.chunks_exact(64)) {
+            out.copy_from_slice(&bitsliced_mul(input.try_into().unwrap(), m));
+        }
+    }
+}
+
+/// Multiplies 64 elements without lookups, so that it vectorizes.
+#[inline(always)]
+fn bitsliced_mul(input: &[u8; 64], products: &[u8; BITS]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    for (bit, &product) in products.iter().enumerate() {
+        for (out, &input) in out.iter_mut().zip(input) {
+            *out ^= product & 0u8.wrapping_sub((input >> bit) & 1);
+        }
+    }
+    out
 }
 
 // Decimation in time (DIT) Fast Walsh-Hadamard Transform of `F::ORDER` elements
@@ -710,14 +755,14 @@ fn ifft_dit_encoder<F: Field>(
     while dist4 <= m {
         for r in (0..mtrunc).step_by(dist4) {
             let iend = r + dist;
-            let log_m01 = skew_lut[iend];
-            let log_m02 = skew_lut[iend + dist];
-            let log_m23 = skew_lut[iend + dist * 2];
+            let m01 = butterfly::<F>(skew_lut[iend]);
+            let m02 = butterfly::<F>(skew_lut[iend + dist]);
+            let m23 = butterfly::<F>(skew_lut[iend + dist * 2]);
 
             // For each set of dist elements:
             // NOTE: this is compatible with klauspost/reedsolomon but diverages from catid/leopard
             for i in r..iend {
-                ifft_dit4::<F>(&mut work[i..], dist, log_m01, log_m23, log_m02);
+                ifft_dit4::<F>(&mut work[i..], dist, &m01, &m23, &m02);
             }
         }
 
@@ -734,12 +779,11 @@ fn ifft_dit_encoder<F: Field>(
         // assume that dist = m / 2
         debug_assert_eq!(dist * 2, m);
 
-        // never the MODULUS, as its index is not a power of two minus one
-        let log_m = skew_lut[dist];
+        let m = butterfly::<F>(skew_lut[dist]);
 
         let (x, y) = work.split_at_mut(dist);
         for i in 0..dist {
-            ifft_dit2::<F>(x[i], y[i], log_m);
+            ifft_dit2::<F>(x[i], y[i], &m);
         }
     }
     // orig:
@@ -770,13 +814,13 @@ fn ifft_dit_decoder<F: Field>(
         // For each set of dist*4 elements:
         for r in (0..mtrunc).step_by(dist4) {
             let iend = r + dist;
-            let log_m01 = skew_lut[iend - 1];
-            let log_m02 = skew_lut[iend + dist - 1];
-            let log_m23 = skew_lut[iend + 2 * dist - 1];
+            let m01 = butterfly::<F>(skew_lut[iend - 1]);
+            let m02 = butterfly::<F>(skew_lut[iend + dist - 1]);
+            let m23 = butterfly::<F>(skew_lut[iend + 2 * dist - 1]);
 
             // For each set of dist elements:
             for i in r..iend {
-                ifft_dit4::<F>(&mut work[i..], dist, log_m01, log_m23, log_m02);
+                ifft_dit4::<F>(&mut work[i..], dist, &m01, &m23, &m02);
             }
         }
 
@@ -800,9 +844,9 @@ fn ifft_dit_decoder<F: Field>(
 fn ifft_dit4<F: Field>(
     work: &mut [&mut [u8]],
     dist: usize,
-    log_m01: F::Elem,
-    log_m23: F::Elem,
-    log_m02: F::Elem,
+    m01: &Option<F::Mul>,
+    m23: &Option<F::Mul>,
+    m02: &Option<F::Mul>,
 ) {
     // TODO: support AVX2 if enabled
     // No simd version
@@ -812,28 +856,20 @@ fn ifft_dit4<F: Field>(
     let (dist2, dist3) = dist2.split_at_mut(dist);
 
     // First layer:
-    if log_m01 == F::MODULUS {
-        slice_xor(&*dist0[0], dist1[0]);
-    } else {
-        ifft_dit2::<F>(dist0[0], dist1[0], log_m01);
-    }
-
-    // never the MODULUS, as its index is not a power of two minus one
-    ifft_dit2::<F>(dist2[0], dist3[0], log_m23);
+    ifft_dit2::<F>(dist0[0], dist1[0], m01);
+    ifft_dit2::<F>(dist2[0], dist3[0], m23);
 
     // Second layer:
-    if log_m02 == F::MODULUS {
-        slice_xor(&*dist0[0], dist2[0]);
-        slice_xor(&*dist1[0], dist3[0]);
-    } else {
-        ifft_dit2::<F>(dist0[0], dist2[0], log_m02);
-        ifft_dit2::<F>(dist1[0], dist3[0], log_m02);
-    }
+    ifft_dit2::<F>(dist0[0], dist2[0], m02);
+    ifft_dit2::<F>(dist1[0], dist3[0], m02);
 }
 
-fn ifft_dit2<F: Field>(x: &mut [u8], y: &mut [u8], log_m: F::Elem) {
+// 2-way butterfly inverse, only the xor without a multiplier (a skew of MODULUS)
+fn ifft_dit2<F: Field>(x: &mut [u8], y: &mut [u8], m: &Option<F::Mul>) {
     slice_xor(&*x, y);
-    F::mul_add(x, y, log_m);
+    if let Some(m) = m {
+        F::mul_add(x, y, m);
+    }
 }
 
 // In-place FFT for encoder and decoder
@@ -846,13 +882,13 @@ fn fft_dit<F: Field>(work: &mut [&mut [u8]], mtrunc: usize, m: usize, skew_lut: 
         // For each set of dist*4 elements:
         for r in (0..mtrunc).step_by(dist4) {
             let iend = r + dist;
-            let log_m01 = skew_lut[iend - 1];
-            let log_m02 = skew_lut[iend + dist - 1];
-            let log_m23 = skew_lut[iend + 2 * dist - 1];
+            let m01 = butterfly::<F>(skew_lut[iend - 1]);
+            let m02 = butterfly::<F>(skew_lut[iend + dist - 1]);
+            let m23 = butterfly::<F>(skew_lut[iend + 2 * dist - 1]);
 
             // For each set of dist elements:
             for i in r..iend {
-                fft_dit4::<F>(&mut work[i..], dist, log_m01, log_m23, log_m02);
+                fft_dit4::<F>(&mut work[i..], dist, &m01, &m23, &m02);
             }
         }
 
@@ -863,14 +899,8 @@ fn fft_dit<F: Field>(work: &mut [&mut [u8]], mtrunc: usize, m: usize, skew_lut: 
     // If there is one layer left:
     if dist4 == 2 {
         for r in (0..mtrunc).step_by(2) {
-            let log_m = skew_lut[r];
             let (x, y) = work.split_at_mut(r + 1);
-
-            if log_m == F::MODULUS {
-                slice_xor(&*x[r], y[0]);
-            } else {
-                fft_dit2::<F>(x[r], y[0], log_m);
-            }
+            fft_dit2::<F>(x[r], y[0], &butterfly::<F>(skew_lut[r]));
         }
     }
 }
@@ -879,65 +909,44 @@ fn fft_dit<F: Field>(work: &mut [&mut [u8]], mtrunc: usize, m: usize, skew_lut: 
 fn fft_dit4<F: Field>(
     work: &mut [&mut [u8]],
     dist: usize,
-    log_m01: F::Elem,
-    log_m23: F::Elem,
-    log_m02: F::Elem,
+    m01: &Option<F::Mul>,
+    m23: &Option<F::Mul>,
+    m02: &Option<F::Mul>,
 ) {
     // TODO: support AVX2 if enabled
     // No simd version
 
-    // First layer:
     let (dist0, dist1) = work.split_at_mut(dist);
     let (dist1, dist2) = dist1.split_at_mut(dist);
     let (dist2, dist3) = dist2.split_at_mut(dist);
 
     // First layer:
-    if log_m02 == F::MODULUS {
-        slice_xor(&*dist0[0], dist2[0]);
-        slice_xor(&*dist1[0], dist3[0]);
-    } else {
-        fft_dit2::<F>(dist0[0], dist2[0], log_m02);
-        fft_dit2::<F>(dist1[0], dist3[0], log_m02);
-    }
+    fft_dit2::<F>(dist0[0], dist2[0], m02);
+    fft_dit2::<F>(dist1[0], dist3[0], m02);
 
     // Second layer:
-    if log_m01 == F::MODULUS {
-        slice_xor(&*dist0[0], dist1[0]);
-    } else {
-        fft_dit2::<F>(dist0[0], dist1[0], log_m01);
-    }
-
-    // never the MODULUS, as its index is not a power of two minus one
-    fft_dit2::<F>(dist2[0], dist3[0], log_m23);
+    fft_dit2::<F>(dist0[0], dist1[0], m01);
+    fft_dit2::<F>(dist2[0], dist3[0], m23);
 }
 
-// 2-way butterfly forward
-fn fft_dit2<F: Field>(x: &mut [u8], y: &mut [u8], log_m: F::Elem) {
-    F::mul_add(x, y, log_m);
+// 2-way butterfly forward, only the xor without a multiplier (a skew of MODULUS)
+fn fft_dit2<F: Field>(x: &mut [u8], y: &mut [u8], m: &Option<F::Mul>) {
+    if let Some(m) = m {
+        F::mul_add(x, y, m);
+    }
     slice_xor(&*x, y);
 }
 
-fn slices_xor(output: &mut [&mut [u8]], input: impl Iterator<Item = impl Buf>) {
+fn slices_xor<'a>(output: &mut [&mut [u8]], input: impl Iterator<Item = &'a [u8]>) {
     output
         .iter_mut()
         .zip(input)
         .for_each(|(out, inp)| slice_xor(inp, out));
 }
 
-// the size of shards is always a multiple of 64
-fn slice_xor(mut input: impl Buf, mut output: &mut [u8]) {
-    // TODO: this unroll is inherited from go code, however it might not be needed
-    while output.remaining_mut() >= 32 && input.remaining() >= 32 {
-        let mut output_buf = &*output;
-        let v0 = output_buf.get_u64_le() ^ input.get_u64_le();
-        let v1 = output_buf.get_u64_le() ^ input.get_u64_le();
-        let v2 = output_buf.get_u64_le() ^ input.get_u64_le();
-        let v3 = output_buf.get_u64_le() ^ input.get_u64_le();
-
-        output.put_u64_le(v0);
-        output.put_u64_le(v1);
-        output.put_u64_le(v2);
-        output.put_u64_le(v3);
+fn slice_xor(input: &[u8], output: &mut [u8]) {
+    for (out, inp) in output.iter_mut().zip(input) {
+        *out ^= inp;
     }
 }
 
@@ -1344,6 +1353,28 @@ mod tests {
         reconstruct(&mut shards, 4).unwrap();
 
         assert!(shards[0] != encoded[0]);
+    }
+
+    /// The kernels against multiplying element by element, for every multiplier and
+    /// every input.
+    #[test]
+    fn gf8_kernels_match_mul_log() {
+        let input: Vec<u8> = (0..=u8::MAX).collect();
+        for log_m in 0..=u8::MAX {
+            let m = Gf8::prepare(log_m);
+
+            let mut out = vec![0u8; input.len()];
+            Gf8::mul(&mut out, &input, &m);
+            for (&x, &product) in input.iter().zip(&out) {
+                assert_eq!(product, mul_log(x, log_m), "x={x} log_m={log_m}");
+            }
+
+            let mut acc = vec![0xA5u8; input.len()];
+            Gf8::mul_add(&mut acc, &input, &m);
+            for (&a, &product) in acc.iter().zip(&out) {
+                assert_eq!(a, 0xA5 ^ product, "log_m={log_m}");
+            }
+        }
     }
 
     /// The MODULUS as a skew means multiplying by zero and needs to be handled

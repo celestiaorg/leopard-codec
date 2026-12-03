@@ -49,28 +49,52 @@ impl Field for Gf16 {
         (a as u32 * b as u32 % MODULUS as u32) as u16
     }
 
-    fn mul_add(x: &mut [u8], y: &[u8], log_m: u16) {
-        mul_with(x, y, log_m, |x, product| *x ^= product);
+    /// `m[j][v]` is `(v << 8j) * exp(log_m)`. Multiplying by a constant is linear over
+    /// GF(2), so a product is the xor of the products of the element's two bytes.
+    type Mul = [[u16; 256]; 2];
+
+    fn prepare(log_m: u16) -> Self::Mul {
+        let tables = &*TABLES;
+        let mut m = [[0u16; 256]; 2];
+        for (j, table) in m.iter_mut().enumerate() {
+            for bit in 0..8 {
+                let product = mul_log(&tables.log, &tables.exp, 1 << (8 * j + bit), log_m);
+                let low = 1 << bit;
+                for v in low..2 * low {
+                    table[v] = table[v - low] ^ product;
+                }
+            }
+        }
+        m
     }
 
-    fn mul(out: &mut [u8], input: &[u8], log_m: u16) {
-        mul_with(out, input, log_m, |out, product| *out = product);
+    fn mul_add(x: &mut [u8], y: &[u8], m: &Self::Mul) {
+        mul_with(x, y, m, |x, product| *x ^= product);
+    }
+
+    fn mul(out: &mut [u8], input: &[u8], m: &Self::Mul) {
+        mul_with(out, input, m, |out, product| *out = product);
     }
 }
 
-/// Applies `op` to each byte of `out` and the matching byte of `input[] * exp(log_m)`.
-fn mul_with(out: &mut [u8], input: &[u8], log_m: u16, op: impl Fn(&mut u8, u8)) {
-    let tables = &*TABLES;
-
+/// Applies `op` to each byte of `out` and the matching byte of the products of
+/// `input[]` looked up in `t`.
+fn mul_with(out: &mut [u8], input: &[u8], t: &[[u16; 256]; 2], op: impl Fn(&mut u8, u8)) {
+    debug_assert!(out.len() == input.len() && out.len() % 64 == 0);
     for (out, input) in out.chunks_exact_mut(64).zip(input.chunks_exact(64)) {
-        let (out_lo, out_hi) = out.split_at_mut(32);
         let (in_lo, in_hi) = input.split_at(32);
+        let mut products = [0u16; 32];
+        for ((p, &lo), &hi) in products.iter_mut().zip(in_lo).zip(in_hi) {
+            *p = t[0][lo as usize] ^ t[1][hi as usize];
+        }
 
-        for i in 0..32 {
-            let elem = u16::from_le_bytes([in_lo[i], in_hi[i]]);
-            let [lo, hi] = mul_log(&tables.log, &tables.exp, elem, log_m).to_le_bytes();
-            op(&mut out_lo[i], lo);
-            op(&mut out_hi[i], hi);
+        // Split the products into bytes in a separate pass: without the table lookups
+        // this loop vectorizes.
+        let (out_lo, out_hi) = out.split_at_mut(32);
+        for ((lo, hi), p) in out_lo.iter_mut().zip(out_hi).zip(products) {
+            let [p_lo, p_hi] = p.to_le_bytes();
+            op(lo, p_lo);
+            op(hi, p_hi);
         }
     }
 }
@@ -178,6 +202,8 @@ fn mul_log(log: &[u16], exp: &[u16], a: u16, log_b: u16) -> u16 {
 
 #[cfg(test)]
 mod tests {
+    use rand::{rngs::StdRng, Rng, RngCore, SeedableRng};
+
     use super::*;
 
     // a * b, for b != 0
@@ -222,6 +248,47 @@ mod tests {
                     poly_mul(to_poly(a), to_poly(b)),
                     "{a} * {b}"
                 );
+            }
+        }
+    }
+
+    /// The kernels against multiplying element by element with `mul_log`, for edge
+    /// and random multipliers, over input with every byte value in both halves.
+    #[test]
+    fn kernels_match_mul_log() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut logs = vec![0, 1, 2, 0x5a5a, MODULUS - 1, MODULUS];
+        logs.extend((0..300).map(|_| rng.random::<u16>()));
+
+        let mut input = vec![0u8; 64 * 64];
+        rng.fill_bytes(&mut input);
+        for (k, chunk) in input.chunks_exact_mut(64).enumerate() {
+            for j in 0..32 {
+                chunk[j] = (k * 32 + j) as u8;
+                chunk[32 + j] = (k * 32 + j + 7) as u8;
+            }
+        }
+
+        for log_m in logs {
+            let mut expected = vec![0u8; input.len()];
+            for (out, input) in expected.chunks_exact_mut(64).zip(input.chunks_exact(64)) {
+                for i in 0..32 {
+                    let elem = u16::from_le_bytes([input[i], input[32 + i]]);
+                    let [lo, hi] = mul_log(&TABLES.log, &TABLES.exp, elem, log_m).to_le_bytes();
+                    out[i] = lo;
+                    out[32 + i] = hi;
+                }
+            }
+
+            let m = Gf16::prepare(log_m);
+            let mut out = vec![0u8; input.len()];
+            Gf16::mul(&mut out, &input, &m);
+            assert_eq!(out, expected, "log_m={log_m}");
+
+            let mut acc = vec![0x3Cu8; input.len()];
+            Gf16::mul_add(&mut acc, &input, &m);
+            for (&a, &product) in acc.iter().zip(&expected) {
+                assert_eq!(a, 0x3C ^ product, "log_m={log_m}");
             }
         }
     }
