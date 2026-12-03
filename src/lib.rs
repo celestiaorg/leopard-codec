@@ -572,22 +572,32 @@ impl Field for Gf8 {
         (a as usize * b as usize % MODULUS as usize) as u8
     }
 
-    /// Products of the basis elements `1 << bit`: multiplying by a constant is linear
-    /// over GF(2), so a product is the xor of the products of the set bits.
-    type Mul = [u8; BITS];
+    /// Products of the 16 values of the low and of the high nibble: multiplying by a
+    /// constant is linear over GF(2), so a product is the xor of these two.
+    type Mul = [[u8; 16]; 2];
 
     fn prepare(log_m: u8) -> Self::Mul {
-        std::array::from_fn(|bit| lut::MUL[log_m as usize][1 << bit])
+        let products = &lut::MUL[log_m as usize];
+        [
+            std::array::from_fn(|v| products[v]),
+            std::array::from_fn(|v| products[v << 4]),
+        ]
     }
 
     fn mul_add(x: &mut [u8], y: &[u8], m: &Self::Mul) {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: avx2 is available
+            return unsafe { x86::gf8_mul::<true>(x, y, m) };
+        }
+        let products = basis_products(m);
         for (x, y) in x
             .as_chunks_mut::<64>()
             .0
             .iter_mut()
             .zip(y.as_chunks::<64>().0)
         {
-            let product = bitsliced_mul(y, m);
+            let product = bitsliced_mul(y, &products);
             for (x, p) in x.iter_mut().zip(product) {
                 *x ^= p;
             }
@@ -595,25 +605,37 @@ impl Field for Gf8 {
     }
 
     fn mul(out: &mut [u8], input: &[u8], m: &Self::Mul) {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: avx2 is available
+            return unsafe { x86::gf8_mul::<false>(out, input, m) };
+        }
+        let products = basis_products(m);
         for (out, input) in out
             .as_chunks_mut::<64>()
             .0
             .iter_mut()
             .zip(input.as_chunks::<64>().0)
         {
-            out.copy_from_slice(&bitsliced_mul(input, m));
+            out.copy_from_slice(&bitsliced_mul(input, &products));
         }
     }
 
     // In one pass per 64 bytes, which is still vectorized.
     fn fft2(x: &mut [u8], y: &mut [u8], m: &Self::Mul) {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: avx2 is available
+            return unsafe { x86::gf8_butterfly::<true>(x, y, m) };
+        }
+        let products = basis_products(m);
         for (x, y) in x
             .as_chunks_mut::<64>()
             .0
             .iter_mut()
-            .zip(y.as_chunks_mut::<64>().0.iter_mut())
+            .zip(y.as_chunks_mut::<64>().0)
         {
-            let product = bitsliced_mul(y, m);
+            let product = bitsliced_mul(y, &products);
             for ((x, y), p) in x.iter_mut().zip(y).zip(product) {
                 *x ^= p;
                 *y ^= *x;
@@ -622,21 +644,32 @@ impl Field for Gf8 {
     }
 
     fn ifft2(x: &mut [u8], y: &mut [u8], m: &Self::Mul) {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: avx2 is available
+            return unsafe { x86::gf8_butterfly::<false>(x, y, m) };
+        }
+        let products = basis_products(m);
         for (x, y) in x
             .as_chunks_mut::<64>()
             .0
             .iter_mut()
-            .zip(y.as_chunks_mut::<64>().0.iter_mut())
+            .zip(y.as_chunks_mut::<64>().0)
         {
             for (x, y) in x.iter().zip(y.iter_mut()) {
                 *y ^= x;
             }
-            let product = bitsliced_mul(y, m);
+            let product = bitsliced_mul(y, &products);
             for (x, p) in x.iter_mut().zip(product) {
                 *x ^= p;
             }
         }
     }
+}
+
+/// Products of the basis elements `1 << bit`, from the nibble products.
+fn basis_products(m: &[[u8; 16]; 2]) -> [u8; BITS] {
+    std::array::from_fn(|bit| m[bit / 4][1 << (bit % 4)])
 }
 
 /// Multiplies 64 elements without lookups, so that it vectorizes.
@@ -1411,6 +1444,48 @@ mod tests {
                 shard
             })
             .collect()
+    }
+
+    /// The 8-bit kernels used on this machine and the bit-sliced ones against the
+    /// multiplication table.
+    #[test]
+    fn gf8_kernels_match_table() {
+        let mut rng = StdRng::seed_from_u64(0);
+        for log_m in 0..=u8::MAX {
+            let x = random_shards(&mut rng, 1, 512).remove(0);
+            let y = random_shards(&mut rng, 1, 512).remove(0);
+            let product = |v: &[u8]| -> Vec<u8> {
+                v.iter()
+                    .map(|&v| lut::MUL[log_m as usize][v as usize])
+                    .collect()
+            };
+            let m = Gf8::prepare(log_m);
+
+            let mut got = vec![0; 512];
+            Gf8::mul(&mut got, &y, &m);
+            assert_eq!(got, product(&y), "mul {log_m}");
+            let mut got = x.clone();
+            Gf8::mul_add(&mut got, &y, &m);
+            assert_eq!(got, xor(&x, &product(&y)), "mul_add {log_m}");
+
+            let (mut gx, mut gy) = (x.clone(), y.clone());
+            Gf8::fft2(&mut gx, &mut gy, &m);
+            let fx = xor(&x, &product(&y));
+            assert_eq!((&gx, &gy), (&fx, &xor(&y, &fx)), "fft2 {log_m}");
+            let (mut gx, mut gy) = (x.clone(), y.clone());
+            Gf8::ifft2(&mut gx, &mut gy, &m);
+            let iy = xor(&x, &y);
+            assert_eq!((&gx, &gy), (&xor(&x, &product(&iy)), &iy), "ifft2 {log_m}");
+
+            let products = basis_products(&m);
+            let got: Vec<u8> = y
+                .as_chunks::<64>()
+                .0
+                .iter()
+                .flat_map(|y| bitsliced_mul(y, &products))
+                .collect();
+            assert_eq!(got, product(&y), "bitsliced {log_m}");
+        }
     }
 
     fn xor(a: &[u8], b: &[u8]) -> Vec<u8> {
