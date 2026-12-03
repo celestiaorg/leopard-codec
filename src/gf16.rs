@@ -65,7 +65,7 @@ impl Field for Gf16 {
         let mut out = [0u8; 64];
         let (out_lo, out_hi) = out.split_at_mut(32);
         // the low bytes of the elements hold bits 0-7, the high bytes bits 8-15
-        for (input, products) in input.chunks_exact(32).zip(m.chunks_exact(8)) {
+        for (input, products) in input.as_chunks::<32>().0.iter().zip(m.as_chunks::<8>().0) {
             for (bit, &[p_lo, p_hi]) in products.iter().enumerate() {
                 for ((lo, hi), &input) in out_lo.iter_mut().zip(out_hi.iter_mut()).zip(input) {
                     let set = 0u8.wrapping_sub((input >> bit) & 1);
@@ -75,6 +75,16 @@ impl Field for Gf16 {
             }
         }
         out
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn mul_simd<const ADD: bool>(x: &mut [u8], y: &[u8], m: &Self::Mul) -> bool {
+        crate::x86::gf16_mul::<ADD>(x, y, m)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn butterfly_simd<const FFT: bool>(x: &mut [u8], y: &mut [u8], m: &Self::Mul) -> bool {
+        crate::x86::gf16_butterfly::<FFT>(x, y, m)
     }
 }
 
@@ -241,7 +251,7 @@ mod tests {
 
         let mut input = vec![0u8; 64 * 64];
         rng.fill_bytes(&mut input);
-        for (k, chunk) in input.chunks_exact_mut(64).enumerate() {
+        for (k, chunk) in input.chunks_mut(64).enumerate() {
             for j in 0..32 {
                 chunk[j] = (k * 32 + j) as u8;
                 chunk[32 + j] = (k * 32 + j + 7) as u8;
@@ -250,7 +260,7 @@ mod tests {
 
         for log_m in logs {
             let mut expected = vec![0u8; input.len()];
-            for (out, input) in expected.chunks_exact_mut(64).zip(input.chunks_exact(64)) {
+            for (out, input) in expected.chunks_mut(64).zip(input.chunks(64)) {
                 for i in 0..32 {
                     let elem = u16::from_le_bytes([input[i], input[32 + i]]);
                     let [lo, hi] = mul_log(&TABLES.log, &TABLES.exp, elem, log_m).to_le_bytes();

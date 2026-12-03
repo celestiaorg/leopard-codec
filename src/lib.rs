@@ -24,6 +24,8 @@ pub const CANTOR_BASIS: [u8; BITS] = [1, 214, 152, 146, 86, 200, 88, 230];
 mod gf16;
 /// lookup tables
 mod lut;
+#[cfg(target_arch = "x86_64")]
+mod x86;
 
 /// Internal kernels exposed for the benchmarks. Not a stable API.
 #[cfg(feature = "bench-internals")]
@@ -193,7 +195,7 @@ impl<F: Field> Leopard<F> {
         let mut shards: Vec<&mut [u8]> = shards.iter_mut().map(|shard| shard.as_mut()).collect();
         let shard_size = check_shards(&shards, false)?;
 
-        if shard_size % 64 != 0 {
+        if !shard_size.is_multiple_of(64) {
             return Err(LeopardError::InvalidShardSize(shard_size));
         }
 
@@ -233,7 +235,7 @@ impl<F: Field> Leopard<F> {
             return Err(LeopardError::TooFewShards(present_shards, data_shards));
         }
 
-        if shard_size % 64 != 0 {
+        if !shard_size.is_multiple_of(64) {
             return Err(LeopardError::InvalidShardSize(shard_size));
         }
 
@@ -388,7 +390,7 @@ fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, 
     };
     // rows which are zero in work: missing shards and padding
     let zero: Vec<bool> = (0..n)
-        .map(|i| shard_of_row(i).map_or(true, |s| empty_shards_mask[s]))
+        .map(|i| shard_of_row(i).is_none_or(|s| empty_shards_mask[s]))
         .collect();
     // rows which are reconstructed: missing shards
     let needed: Vec<bool> = (0..n)
@@ -579,14 +581,28 @@ mod field {
         /// Multiplies the elements of 64 bytes of a shard by m.
         fn mul64(input: &[u8; 64], m: &Self::Mul) -> [u8; 64];
 
-        // The kernels below take slices of the same length, a multiple of 64 bytes, and
-        // work one 64-byte block at a time, so that each pass over a block vectorizes.
+        /// `x[] ^= y[] * m` if `ADD`, else `x[] = y[] * m`, with SIMD kernels chosen at
+        /// runtime. False, with nothing written, if the CPU has none.
+        fn mul_simd<const ADD: bool>(_x: &mut [u8], _y: &[u8], _m: &Self::Mul) -> bool {
+            false
+        }
+        /// `fft2` if `FFT`, else `ifft2`, as `mul_simd`.
+        fn butterfly_simd<const FFT: bool>(_x: &mut [u8], _y: &mut [u8], _m: &Self::Mul) -> bool {
+            false
+        }
+
+        // The kernels below take slices of the same length, a multiple of 64 bytes. They
+        // run the SIMD kernels if the CPU has them, otherwise work one 64-byte block at a
+        // time, so that each pass over a block vectorizes.
 
         /// x[] ^= y[] * m
         fn mul_add(x: &mut [u8], y: &[u8], m: &Self::Mul) {
-            debug_assert!(x.len() == y.len() && x.len() % 64 == 0);
-            for (x, y) in x.chunks_exact_mut(64).zip(y.chunks_exact(64)) {
-                let product = Self::mul64(y.try_into().unwrap(), m);
+            debug_assert!(x.len() == y.len() && x.len().is_multiple_of(64));
+            if Self::mul_simd::<true>(x, y, m) {
+                return;
+            }
+            for (x, y) in x.as_chunks_mut::<64>().0.iter_mut().zip(y.as_chunks().0) {
+                let product = Self::mul64(y, m);
                 for (x, p) in x.iter_mut().zip(product) {
                     *x ^= p;
                 }
@@ -595,17 +611,28 @@ mod field {
 
         /// out[] = input[] * m
         fn mul(out: &mut [u8], input: &[u8], m: &Self::Mul) {
-            debug_assert!(out.len() == input.len() && out.len() % 64 == 0);
-            for (out, input) in out.chunks_exact_mut(64).zip(input.chunks_exact(64)) {
-                out.copy_from_slice(&Self::mul64(input.try_into().unwrap(), m));
+            debug_assert!(out.len() == input.len() && out.len().is_multiple_of(64));
+            if Self::mul_simd::<false>(out, input, m) {
+                return;
+            }
+            for (out, input) in out.as_chunks_mut().0.iter_mut().zip(input.as_chunks().0) {
+                *out = Self::mul64(input, m);
             }
         }
 
         /// FFT butterfly: x[] ^= y[] * m, then y[] ^= x[]
         fn fft2(x: &mut [u8], y: &mut [u8], m: &Self::Mul) {
-            debug_assert!(x.len() == y.len() && x.len() % 64 == 0);
-            for (x, y) in x.chunks_exact_mut(64).zip(y.chunks_exact_mut(64)) {
-                let product = Self::mul64((&*y).try_into().unwrap(), m);
+            debug_assert!(x.len() == y.len() && x.len().is_multiple_of(64));
+            if Self::butterfly_simd::<true>(x, y, m) {
+                return;
+            }
+            for (x, y) in x
+                .as_chunks_mut::<64>()
+                .0
+                .iter_mut()
+                .zip(y.as_chunks_mut().0)
+            {
+                let product = Self::mul64(y, m);
                 for ((x, y), p) in x.iter_mut().zip(y).zip(product) {
                     *x ^= p;
                     *y ^= *x;
@@ -615,13 +642,21 @@ mod field {
 
         /// IFFT butterfly: y[] ^= x[], then x[] ^= y[] * m
         fn ifft2(x: &mut [u8], y: &mut [u8], m: &Self::Mul) {
-            debug_assert!(x.len() == y.len() && x.len() % 64 == 0);
-            for (x, y) in x.chunks_exact_mut(64).zip(y.chunks_exact_mut(64)) {
+            debug_assert!(x.len() == y.len() && x.len().is_multiple_of(64));
+            if Self::butterfly_simd::<false>(x, y, m) {
+                return;
+            }
+            for (x, y) in x
+                .as_chunks_mut::<64>()
+                .0
+                .iter_mut()
+                .zip(y.as_chunks_mut().0)
+            {
                 // not `slice_xor`: a call per 64 bytes made the codec about 35% slower
                 for (x, y) in x.iter().zip(y.iter_mut()) {
                     *y ^= x;
                 }
-                let product = Self::mul64((&*y).try_into().unwrap(), m);
+                let product = Self::mul64(y, m);
                 for (x, p) in x.iter_mut().zip(product) {
                     *x ^= p;
                 }
@@ -683,6 +718,16 @@ impl Field for Gf8 {
             }
         }
         out
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn mul_simd<const ADD: bool>(x: &mut [u8], y: &[u8], m: &Self::Mul) -> bool {
+        x86::gf8_mul::<ADD>(x, y, m)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn butterfly_simd<const FFT: bool>(x: &mut [u8], y: &mut [u8], m: &Self::Mul) -> bool {
+        x86::gf8_butterfly::<FFT>(x, y, m)
     }
 }
 
@@ -1791,7 +1836,7 @@ mod tests {
         let mut arrays: Vec<[u8; 64]> = vecs.iter().map(|s| s[..].try_into().unwrap()).collect();
         let mut boxes: Vec<Box<[u8]>> = vecs.iter().map(|s| s[..].into()).collect();
         let mut flat = vecs.concat();
-        let mut slices: Vec<&mut [u8]> = flat.chunks_exact_mut(64).collect();
+        let mut slices: Vec<&mut [u8]> = flat.chunks_mut(64).collect();
 
         encode(&mut vecs, 4).unwrap();
         encode(&mut arrays, 4).unwrap();
@@ -2002,7 +2047,7 @@ mod tests {
             .collect()
     }
 
-    fn xor(a: &[u8], b: &[u8]) -> Vec<u8> {
+    pub(crate) fn xor(a: &[u8], b: &[u8]) -> Vec<u8> {
         a.iter().zip(b).map(|(a, b)| a ^ b).collect()
     }
 }
