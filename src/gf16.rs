@@ -60,19 +60,36 @@ impl Field for Gf16 {
 
 /// Applies `op` to each byte of `out` and the matching byte of `input[] * exp(log_m)`.
 fn mul_with(out: &mut [u8], input: &[u8], log_m: u16, op: impl Fn(&mut u8, u8)) {
-    let tables = &*TABLES;
+    let t = byte_tables(log_m);
 
     for (out, input) in out.chunks_exact_mut(64).zip(input.chunks_exact(64)) {
         let (out_lo, out_hi) = out.split_at_mut(32);
         let (in_lo, in_hi) = input.split_at(32);
 
         for i in 0..32 {
-            let elem = u16::from_le_bytes([in_lo[i], in_hi[i]]);
-            let [lo, hi] = mul_log(&tables.log, &tables.exp, elem, log_m).to_le_bytes();
+            let (lo, hi) = (in_lo[i] as usize, in_hi[i] as usize);
+            let [lo, hi] = (t[0][lo] ^ t[1][hi]).to_le_bytes();
             op(&mut out_lo[i], lo);
             op(&mut out_hi[i], hi);
         }
     }
+}
+
+/// `t[j][v]` is `(v << 8j) * exp(log_m)`. Multiplying by a constant is linear over
+/// GF(2), so a product is the xor of the products of the element's two bytes.
+fn byte_tables(log_m: u16) -> [[u16; 256]; 2] {
+    let tables = &*TABLES;
+    let mut t = [[0u16; 256]; 2];
+    for (j, t) in t.iter_mut().enumerate() {
+        for bit in 0..8 {
+            let product = mul_log(&tables.log, &tables.exp, 1 << (8 * j + bit), log_m);
+            let low = 1 << bit;
+            for v in low..2 * low {
+                t[v] = t[v - low] ^ product;
+            }
+        }
+    }
+    t
 }
 
 struct Tables {
