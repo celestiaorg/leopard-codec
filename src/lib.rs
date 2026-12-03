@@ -304,7 +304,7 @@ fn encode_inner<F: Field>(shards: &mut [&mut [u8]], data_shards: usize, shard_si
     }
 
     // work <- FFT(work, m, 0)
-    fft_dit::<F>(&mut work, parity_shards, m, F::fft_skew());
+    fft_dit::<F>(&mut work, parity_shards, m, F::fft_skew(), None);
 
     for (shard, work) in shards[data_shards..].iter_mut().zip(work.iter()) {
         shard.copy_from_slice(work);
@@ -469,7 +469,14 @@ fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, 
     }
 
     // work <- FFT(work, n, 0) truncated to m + dataShards
-    fft_dit::<F>(&mut work, m + data_shards, n, F::fft_skew());
+    // only the rows of missing shards are needed
+    let needed: Vec<bool> = (0..n)
+        .map(|i| match i.checked_sub(m) {
+            None => i < parity_shards && empty_shards_mask[i + data_shards],
+            Some(i) => i < data_shards && empty_shards_mask[i],
+        })
+        .collect();
+    fft_dit::<F>(&mut work, m + data_shards, n, F::fft_skew(), Some(&needed));
 
     // Reveal erasures
     //
@@ -887,7 +894,18 @@ fn ifft_dit2<F: Field>(x: &mut [u8], y: &mut [u8], m: &Option<F::Mul>) {
 }
 
 // In-place FFT for encoder and decoder
-fn fft_dit<F: Field>(work: &mut [&mut [u8]], mtrunc: usize, m: usize, skew_lut: &[F::Elem]) {
+//
+// `needed`: if given, which rows of the output are used, others may be left unfinished.
+fn fft_dit<F: Field>(
+    work: &mut [&mut [u8]],
+    mtrunc: usize,
+    m: usize,
+    skew_lut: &[F::Elem],
+    needed: Option<&[bool]>,
+) {
+    // Butterflies only change their own rows, and later layers only read a subset of them.
+    let skip = |rows: std::ops::Range<usize>| needed.is_some_and(|n| !n[rows].contains(&true));
+
     // Decimation in time: Unroll 2 layers at a time
     let mut dist4 = m;
     let mut dist = m >> 2;
@@ -895,6 +913,10 @@ fn fft_dit<F: Field>(work: &mut [&mut [u8]], mtrunc: usize, m: usize, skew_lut: 
     while dist != 0 {
         // For each set of dist*4 elements:
         for r in (0..mtrunc).step_by(dist4) {
+            if skip(r..r + dist4) {
+                continue;
+            }
+
             let iend = r + dist;
             let m01 = butterfly::<F>(skew_lut[iend - 1]);
             let m02 = butterfly::<F>(skew_lut[iend + dist - 1]);
@@ -913,6 +935,9 @@ fn fft_dit<F: Field>(work: &mut [&mut [u8]], mtrunc: usize, m: usize, skew_lut: 
     // If there is one layer left:
     if dist4 == 2 {
         for r in (0..mtrunc).step_by(2) {
+            if skip(r..r + 2) {
+                continue;
+            }
             let (x, y) = work.split_at_mut(r + 1);
             fft_dit2::<F>(x[r], y[0], &butterfly::<F>(skew_lut[r]));
         }
