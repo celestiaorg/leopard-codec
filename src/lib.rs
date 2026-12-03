@@ -449,7 +449,14 @@ fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, 
     }
 
     // work <- IFFT(work, n, 0)
-    ifft_dit_decoder::<F>(m + data_shards, &mut work, n, F::fft_skew());
+    // rows which are known to be zero, the IFFT skips butterflies of only zeros
+    let mut zero: Vec<bool> = (0..n)
+        .map(|i| match i.checked_sub(m) {
+            None => i >= parity_shards || empty_shards_mask[i + data_shards],
+            Some(i) => i >= data_shards || empty_shards_mask[i],
+        })
+        .collect();
+    ifft_dit_decoder::<F>(m + data_shards, &mut work, n, F::fft_skew(), &mut zero);
 
     // work <- FormalDerivative(work, n)
     for i in 1..n {
@@ -805,6 +812,7 @@ fn ifft_dit_decoder<F: Field>(
     work: &mut [&mut [u8]],
     m: usize,
     skew_lut: &[F::Elem],
+    zero: &mut [bool],
 ) {
     // Decimation in time: Unroll 2 layers at a time
     let mut dist = 1;
@@ -813,6 +821,12 @@ fn ifft_dit_decoder<F: Field>(
     while dist4 <= m {
         // For each set of dist*4 elements:
         for r in (0..mtrunc).step_by(dist4) {
+            // butterflies of zeros give zeros
+            if zero[r..r + dist4].iter().all(|&zero| zero) {
+                continue;
+            }
+            zero[r..r + dist4].fill(false);
+
             let iend = r + dist;
             let m01 = butterfly::<F>(skew_lut[iend - 1]);
             let m02 = butterfly::<F>(skew_lut[iend + dist - 1]);
