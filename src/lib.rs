@@ -138,53 +138,54 @@ fn encode_inner<F: Field>(shards: &mut [&mut [u8]], data_shards: usize, shard_si
     // the first m rows are where the resulting parity shards will end up,
     // another m rows are needed if the data doesn't fit in m.
     let rows = if m < data_shards { 2 * m } else { m };
-    let mut work_mem = vec![0; rows * shard_size];
-    let mut work: Vec<_> = work_mem.chunks_exact_mut(shard_size).collect();
+    with_work_mem(rows * shard_size, |work_mem| {
+        let mut work: Vec<_> = work_mem.chunks_exact_mut(shard_size).collect();
 
-    let skew_lut = &F::fft_skew()[m - 1..];
+        let skew_lut = &F::fft_skew()[m - 1..];
 
-    ifft_dit_encoder::<F>(
-        &shards[..data_shards],
-        mtrunc,
-        &mut work,
-        None, // No xor output
-        m,
-        skew_lut,
-    );
+        ifft_dit_encoder::<F>(
+            &shards[..data_shards],
+            mtrunc,
+            &mut work,
+            None, // No xor output
+            m,
+            skew_lut,
+        );
 
-    let last_count = data_shards % m;
+        let last_count = data_shards % m;
 
-    // goto skip_body
-    if m < data_shards {
-        let (xor_out, work) = work.split_at_mut(m);
-        let mut n = m;
+        // goto skip_body
+        if m < data_shards {
+            let (xor_out, work) = work.split_at_mut(m);
+            let mut n = m;
 
-        // for sets of m data pieces
-        while n <= data_shards - m {
-            // work <- work xor IFFT(data + i, m, m + i)
-            ifft_dit_encoder::<F>(&shards[n..], m, work, Some(xor_out), m, &skew_lut[n..]);
-            n += m;
+            // for sets of m data pieces
+            while n <= data_shards - m {
+                // work <- work xor IFFT(data + i, m, m + i)
+                ifft_dit_encoder::<F>(&shards[n..], m, work, Some(xor_out), m, &skew_lut[n..]);
+                n += m;
+            }
+
+            // Handle final partial set of m pieces:
+            if last_count != 0 {
+                ifft_dit_encoder::<F>(
+                    &shards[n..],
+                    last_count,
+                    work,
+                    Some(xor_out),
+                    m,
+                    &skew_lut[n..],
+                );
+            }
         }
 
-        // Handle final partial set of m pieces:
-        if last_count != 0 {
-            ifft_dit_encoder::<F>(
-                &shards[n..],
-                last_count,
-                work,
-                Some(xor_out),
-                m,
-                &skew_lut[n..],
-            );
+        // work <- FFT(work, m, 0)
+        fft_dit::<F>(&mut work, parity_shards, m, F::fft_skew(), None);
+
+        for (shard, work) in shards[data_shards..].iter_mut().zip(work.iter()) {
+            shard.copy_from_slice(work);
         }
-    }
-
-    // work <- FFT(work, m, 0)
-    fft_dit::<F>(&mut work, parity_shards, m, F::fft_skew(), None);
-
-    for (shard, work) in shards[data_shards..].iter_mut().zip(work.iter()) {
-        shard.copy_from_slice(work);
-    }
+    })
 }
 
 /// Validates shards amounts.
@@ -335,85 +336,105 @@ fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, 
 
     fwht::<F>(&mut err_locs, n, n);
 
-    let mut work_mem = vec![0u8; shard_size * n];
-    let mut work: Vec<_> = work_mem.chunks_exact_mut(shard_size).collect();
+    with_work_mem(shard_size * n, |work_mem| {
+        let mut work: Vec<_> = work_mem.chunks_exact_mut(shard_size).collect();
 
-    for i in 0..parity_shards {
-        if !empty_shards_mask[i + data_shards] {
-            F::mul_once(work[i], shards[i + data_shards], err_locs[i]);
-        } else {
-            work[i].fill(0);
+        for i in 0..parity_shards {
+            if !empty_shards_mask[i + data_shards] {
+                F::mul_once(work[i], shards[i + data_shards], err_locs[i]);
+            } else {
+                work[i].fill(0);
+            }
         }
-    }
-    for work in work.iter_mut().take(m).skip(parity_shards) {
-        work.fill(0);
-    }
-
-    // work <- original data
-    for i in 0..data_shards {
-        if !empty_shards_mask[i] {
-            F::mul_once(work[m + i], shards[i], err_locs[m + i])
-        } else {
-            work[m + i].fill(0);
-        }
-    }
-    for work in work.iter_mut().take(n).skip(m + data_shards) {
-        work.fill(0);
-    }
-
-    // work <- IFFT(work, n, 0)
-    // rows which are known to be zero, the IFFT skips butterflies of only zeros
-    let mut zero: Vec<bool> = (0..n)
-        .map(|i| match i.checked_sub(m) {
-            None => i >= parity_shards || empty_shards_mask[i + data_shards],
-            Some(i) => i >= data_shards || empty_shards_mask[i],
-        })
-        .collect();
-    ifft_dit_decoder::<F>(m + data_shards, &mut work, n, F::fft_skew(), &mut zero);
-
-    // work <- FormalDerivative(work, n)
-    for i in 1..n {
-        let width = ((i ^ (i - 1)) + 1) >> 1;
-        let (output, input) = work.split_at_mut(i);
-        slices_xor(
-            &mut output[i - width..],
-            input.iter_mut().map(|elem| &**elem),
-        );
-    }
-
-    // work <- FFT(work, n, 0) truncated to m + dataShards
-    // only the rows of missing shards are needed
-    let needed: Vec<bool> = (0..n)
-        .map(|i| match i.checked_sub(m) {
-            None => i < parity_shards && empty_shards_mask[i + data_shards],
-            Some(i) => i < data_shards && empty_shards_mask[i],
-        })
-        .collect();
-    fft_dit::<F>(&mut work, m + data_shards, n, F::fft_skew(), Some(&needed));
-
-    // Reveal erasures
-    //
-    //  Original = -ErrLocator * FFT( Derivative( IFFT( ErrLocator * ReceivedData ) ) )
-    //  mul_mem(x, y, log_m, ) equals x[] = y[] * log_m
-    //
-    // mem layout: [Recovery Data (Power of Two = M)] [Original Data (K)] [Zero Padding out to N]
-    for (i, shard) in shards.iter_mut().enumerate() {
-        if !empty_shards_mask[i] {
-            continue;
+        for work in work.iter_mut().take(m).skip(parity_shards) {
+            work.fill(0);
         }
 
-        if i >= data_shards {
-            // parity shard
-            F::mul_once(
-                shard,
-                work[i - data_shards],
-                F::sub_mod(F::MODULUS, err_locs[i - data_shards]),
+        // work <- original data
+        for i in 0..data_shards {
+            if !empty_shards_mask[i] {
+                F::mul_once(work[m + i], shards[i], err_locs[m + i])
+            } else {
+                work[m + i].fill(0);
+            }
+        }
+        for work in work.iter_mut().take(n).skip(m + data_shards) {
+            work.fill(0);
+        }
+
+        // work <- IFFT(work, n, 0)
+        // rows which are known to be zero, the IFFT skips butterflies of only zeros
+        let mut zero: Vec<bool> = (0..n)
+            .map(|i| match i.checked_sub(m) {
+                None => i >= parity_shards || empty_shards_mask[i + data_shards],
+                Some(i) => i >= data_shards || empty_shards_mask[i],
+            })
+            .collect();
+        ifft_dit_decoder::<F>(m + data_shards, &mut work, n, F::fft_skew(), &mut zero);
+
+        // work <- FormalDerivative(work, n)
+        for i in 1..n {
+            let width = ((i ^ (i - 1)) + 1) >> 1;
+            let (output, input) = work.split_at_mut(i);
+            slices_xor(
+                &mut output[i - width..],
+                input.iter_mut().map(|elem| &**elem),
             );
-        } else {
-            // data shard
-            F::mul_once(shard, work[i + m], F::sub_mod(F::MODULUS, err_locs[i + m]));
         }
+
+        // work <- FFT(work, n, 0) truncated to m + dataShards
+        // only the rows of missing shards are needed
+        let needed: Vec<bool> = (0..n)
+            .map(|i| match i.checked_sub(m) {
+                None => i < parity_shards && empty_shards_mask[i + data_shards],
+                Some(i) => i < data_shards && empty_shards_mask[i],
+            })
+            .collect();
+        fft_dit::<F>(&mut work, m + data_shards, n, F::fft_skew(), Some(&needed));
+
+        // Reveal erasures
+        //
+        //  Original = -ErrLocator * FFT( Derivative( IFFT( ErrLocator * ReceivedData ) ) )
+        //  mul_mem(x, y, log_m, ) equals x[] = y[] * log_m
+        //
+        // mem layout: [Recovery Data (Power of Two = M)] [Original Data (K)] [Zero Padding out to N]
+        for (i, shard) in shards.iter_mut().enumerate() {
+            if !empty_shards_mask[i] {
+                continue;
+            }
+
+            if i >= data_shards {
+                // parity shard
+                F::mul_once(
+                    shard,
+                    work[i - data_shards],
+                    F::sub_mod(F::MODULUS, err_locs[i - data_shards]),
+                );
+            } else {
+                // data shard
+                F::mul_once(shard, work[i + m], F::sub_mod(F::MODULUS, err_locs[i + m]));
+            }
+        }
+    })
+}
+
+/// Calls `f` with a buffer of `len` bytes which isn't zeroed. Up to 1 MiB it is kept
+/// for the next calls on the thread, sparing the allocation and its page faults.
+fn with_work_mem<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    const MAX_KEPT: usize = 1 << 20;
+    thread_local! {
+        static WORK_MEM: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
+
+    if len > MAX_KEPT {
+        return f(&mut vec![0; len]);
+    }
+    WORK_MEM.with_borrow_mut(|work_mem| {
+        if work_mem.len() < len {
+            work_mem.resize(len, 0);
+        }
+        f(&mut work_mem[..len])
+    })
 }
 
 fn shard_size(shards: &[impl AsRef<[u8]>]) -> usize {
