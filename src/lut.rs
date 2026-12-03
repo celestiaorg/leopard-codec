@@ -21,6 +21,7 @@ pub fn exp(x: u8) -> u8 {
     unsafe { *EXP.get_unchecked(x as usize) }
 }
 
+#[cfg(test)]
 #[inline]
 pub fn mul(x: u8, y: u8) -> u8 {
     // SAFETY: it has the sizes of ORDER, so u8 must be in bounds
