@@ -584,9 +584,9 @@ mod field {
         type Mul;
         /// Prepares multiplying by exp(log_m).
         fn prepare(log_m: Self::Elem) -> Self::Mul;
-        /// x[] ^= y[] * m
+        /// x[] ^= y[] * m, for slices of the same length, a multiple of 64 bytes
         fn mul_add(x: &mut [u8], y: &[u8], m: &Self::Mul);
-        /// out[] = input[] * m
+        /// out[] = input[] * m, for slices of the same length, a multiple of 64 bytes
         fn mul(out: &mut [u8], input: &[u8], m: &Self::Mul);
     }
 }
@@ -635,6 +635,7 @@ impl Field for Gf8 {
     }
 
     fn mul_add(x: &mut [u8], y: &[u8], m: &Self::Mul) {
+        debug_assert!(x.len() == y.len() && x.len() % 64 == 0);
         for (x, y) in x.chunks_exact_mut(64).zip(y.chunks_exact(64)) {
             let product = bitsliced_mul(y.try_into().unwrap(), m);
             for (x, p) in x.iter_mut().zip(product) {
@@ -644,6 +645,7 @@ impl Field for Gf8 {
     }
 
     fn mul(out: &mut [u8], input: &[u8], m: &Self::Mul) {
+        debug_assert!(out.len() == input.len() && out.len() % 64 == 0);
         for (out, input) in out.chunks_exact_mut(64).zip(input.chunks_exact(64)) {
             out.copy_from_slice(&bitsliced_mul(input.try_into().unwrap(), m));
         }
@@ -848,7 +850,7 @@ fn ifft_dit4<F: Field>(
     ifft_dit2::<F>(dist1[0], dist3[0], m02);
 }
 
-// 2-way butterfly inverse, only the xor if the multiplier is exp(MODULUS)
+// 2-way butterfly inverse, only the xor without a multiplier (a skew of MODULUS)
 fn ifft_dit2<F: Field>(x: &mut [u8], y: &mut [u8], m: &Option<F::Mul>) {
     slice_xor(&*x, y);
     if let Some(m) = m {
@@ -913,7 +915,7 @@ fn fft_dit4<F: Field>(
     fft_dit2::<F>(dist2[0], dist3[0], m23);
 }
 
-// 2-way butterfly forward, only the xor if the multiplier is exp(MODULUS)
+// 2-way butterfly forward, only the xor without a multiplier (a skew of MODULUS)
 fn fft_dit2<F: Field>(x: &mut [u8], y: &mut [u8], m: &Option<F::Mul>) {
     if let Some(m) = m {
         F::mul_add(x, y, m);

@@ -49,10 +49,23 @@ impl Field for Gf16 {
         (a as u32 * b as u32 % MODULUS as u32) as u16
     }
 
+    /// `m[j][v]` is `(v << 8j) * exp(log_m)`. Multiplying by a constant is linear over
+    /// GF(2), so a product is the xor of the products of the element's two bytes.
     type Mul = [[u16; 256]; 2];
 
     fn prepare(log_m: u16) -> Self::Mul {
-        byte_tables(log_m)
+        let tables = &*TABLES;
+        let mut m = [[0u16; 256]; 2];
+        for (j, table) in m.iter_mut().enumerate() {
+            for bit in 0..8 {
+                let product = mul_log(&tables.log, &tables.exp, 1 << (8 * j + bit), log_m);
+                let low = 1 << bit;
+                for v in low..2 * low {
+                    table[v] = table[v - low] ^ product;
+                }
+            }
+        }
+        m
     }
 
     fn mul_add(x: &mut [u8], y: &[u8], m: &Self::Mul) {
@@ -64,8 +77,10 @@ impl Field for Gf16 {
     }
 }
 
-/// Applies `op` to each byte of `out` and the matching byte of `input[] * t`.
+/// Applies `op` to each byte of `out` and the matching byte of the products of
+/// `input[]` looked up in `t`.
 fn mul_with(out: &mut [u8], input: &[u8], t: &[[u16; 256]; 2], op: impl Fn(&mut u8, u8)) {
+    debug_assert!(out.len() == input.len() && out.len() % 64 == 0);
     for (out, input) in out.chunks_exact_mut(64).zip(input.chunks_exact(64)) {
         let (in_lo, in_hi) = input.split_at(32);
         let mut products = [0u16; 32];
@@ -73,7 +88,8 @@ fn mul_with(out: &mut [u8], input: &[u8], t: &[[u16; 256]; 2], op: impl Fn(&mut 
             *p = t[0][lo as usize] ^ t[1][hi as usize];
         }
 
-        // apart from the lookups, so that this vectorizes
+        // Split the products into bytes in a separate pass: without the table lookups
+        // this loop vectorizes.
         let (out_lo, out_hi) = out.split_at_mut(32);
         for ((lo, hi), p) in out_lo.iter_mut().zip(out_hi).zip(products) {
             let [p_lo, p_hi] = p.to_le_bytes();
@@ -81,23 +97,6 @@ fn mul_with(out: &mut [u8], input: &[u8], t: &[[u16; 256]; 2], op: impl Fn(&mut 
             op(hi, p_hi);
         }
     }
-}
-
-/// `t[j][v]` is `(v << 8j) * exp(log_m)`. Multiplying by a constant is linear over
-/// GF(2), so a product is the xor of the products of the element's two bytes.
-fn byte_tables(log_m: u16) -> [[u16; 256]; 2] {
-    let tables = &*TABLES;
-    let mut t = [[0u16; 256]; 2];
-    for (j, t) in t.iter_mut().enumerate() {
-        for bit in 0..8 {
-            let product = mul_log(&tables.log, &tables.exp, 1 << (8 * j + bit), log_m);
-            let low = 1 << bit;
-            for v in low..2 * low {
-                t[v] = t[v - low] ^ product;
-            }
-        }
-    }
-    t
 }
 
 struct Tables {
