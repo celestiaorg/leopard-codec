@@ -22,7 +22,6 @@ pub(crate) struct Gf16;
 impl Field for Gf16 {
     type Elem = u16;
 
-    const ORDER: usize = ORDER;
     const MODULUS: u16 = MODULUS;
 
     fn fft_skew() -> &'static [u16] {

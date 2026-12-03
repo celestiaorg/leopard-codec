@@ -284,7 +284,7 @@ fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, 
     }
 
     let one = F::Elem::from(1);
-    let mut err_locs = vec![F::Elem::default(); F::ORDER];
+    let mut err_locs = vec![F::Elem::default(); n];
 
     for (&is_empty, err_loc) in empty_shards_mask
         .iter()
@@ -312,14 +312,24 @@ fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, 
 
     // TODO: No inversion...
 
-    // Evaluate error locator polynomial8
-    fwht::<F>(&mut err_locs, F::ORDER, m + data_shards);
+    // Evaluate error locator polynomial: FWHT, multiply by log_walsh, FWHT, all of
+    // ORDER size. Only the first n values are used. The input is zero from n on, so
+    // the first FWHT repeats with period n, and the first n values of the second one
+    // only depend on the sums of its inputs which are equal modulo n.
+    fwht::<F>(&mut err_locs, n, m + data_shards);
 
-    for (err, &log_walsh) in err_locs.iter_mut().zip(F::log_walsh()) {
+    let mut log_walsh = F::log_walsh().chunks_exact(n);
+    let mut folded = log_walsh.next().unwrap().to_vec();
+    for chunk in log_walsh {
+        for (folded, &log_walsh) in folded.iter_mut().zip(chunk) {
+            *folded = F::add_mod(*folded, log_walsh);
+        }
+    }
+    for (err, log_walsh) in err_locs.iter_mut().zip(folded) {
         *err = F::mul_mod(*err, log_walsh);
     }
 
-    fwht::<F>(&mut err_locs, F::ORDER, F::ORDER);
+    fwht::<F>(&mut err_locs, n, n);
 
     let mut work_mem = vec![0u8; shard_size * n];
     let mut work: Vec<_> = work_mem.chunks_exact_mut(shard_size).collect();
@@ -488,8 +498,6 @@ trait Field {
     /// Field element, logarithms of the elements are of the same type.
     type Elem: Copy + PartialEq + Default + From<u8> + 'static;
 
-    /// Number of elements in the field.
-    const ORDER: usize;
     /// Modulus for the operations on logarithms.
     const MODULUS: Self::Elem;
 
@@ -526,7 +534,6 @@ struct Gf8;
 impl Field for Gf8 {
     type Elem = u8;
 
-    const ORDER: usize = ORDER;
     const MODULUS: u8 = MODULUS;
 
     fn fft_skew() -> &'static [u8] {
@@ -623,9 +630,9 @@ fn fwht<F: Field>(data: &mut [F::Elem], m: usize, mtrunc: usize) {
 
     // If there is one layer left:
     if dist < m {
-        for i in 0..dist {
-            let (first, second) = data.split_at_mut(i + 1);
-            fwht2::<F>(&mut first[i], &mut second[dist]);
+        let (first, second) = data.split_at_mut(dist);
+        for (a, b) in first.iter_mut().zip(second) {
+            fwht2::<F>(a, b);
         }
     }
 }
