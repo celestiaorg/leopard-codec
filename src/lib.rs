@@ -261,8 +261,10 @@ fn encode_inner<F: Field>(shards: &mut [&mut [u8]], data_shards: usize, shard_si
     let mtrunc = m.min(data_shards);
 
     // 'work' is a temporary buffer where the parity shards are computed.
-    // the first half of it is where the resulting parity shards will end up.
-    let mut work_mem = vec![0; 2 * m * shard_size];
+    // the first m rows are where the resulting parity shards will end up,
+    // another m rows are needed if the data doesn't fit in m.
+    let rows = if m < data_shards { 2 * m } else { m };
+    let mut work_mem = vec![0; rows * shard_size];
     let mut work: Vec<_> = work_mem.chunks_exact_mut(shard_size).collect();
 
     let skew_lut = &F::fft_skew()[m - 1..];
