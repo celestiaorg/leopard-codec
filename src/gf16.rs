@@ -85,13 +85,23 @@ fn mul_with(out: &mut [u8], input: &[u8], t: &[[u16; 256]; 2], op: impl Fn(&mut 
 /// GF(2), so a product is the xor of the products of the element's two bytes.
 fn byte_tables(log_m: u16) -> [[u16; 256]; 2] {
     let tables = &*TABLES;
-    let mut t = [[0u16; 256]; 2];
-    for (j, t) in t.iter_mut().enumerate() {
-        for bit in 0..8 {
-            let product = mul_log(&tables.log, &tables.exp, 1 << (8 * j + bit), log_m);
+    // products of the 4 nibbles of an element
+    let mut nibbles = [[0u16; 16]; 4];
+    for (j, n) in nibbles.iter_mut().enumerate() {
+        for bit in 0..4 {
+            let product = mul_log(&tables.log, &tables.exp, 1 << (4 * j + bit), log_m);
             let low = 1 << bit;
             for v in low..2 * low {
-                t[v] = t[v - low] ^ product;
+                n[v] = n[v - low] ^ product;
+            }
+        }
+    }
+
+    let mut t = [[0u16; 256]; 2];
+    for (t, [lo, hi]) in t.iter_mut().zip([[0, 1], [2, 3]]) {
+        for (row, &hi) in t.chunks_exact_mut(16).zip(&nibbles[hi]) {
+            for (entry, &lo) in row.iter_mut().zip(&nibbles[lo]) {
+                *entry = lo ^ hi;
             }
         }
     }
