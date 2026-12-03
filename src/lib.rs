@@ -410,7 +410,7 @@ fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, 
     // work <- present shards times the error locator, other rows stay zero
     for (i, work) in work.iter_mut().enumerate() {
         if let Some(s) = shard_of_row(i).filter(|&s| !empty_shards_mask[s]) {
-            F::mul_once(work, shards[s], err_locs[i]);
+            F::mul(work, shards[s], &F::prepare(err_locs[i]));
         }
     }
 
@@ -436,7 +436,8 @@ fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, 
     for (i, work) in work.iter().enumerate() {
         if needed[i] {
             let s = shard_of_row(i).unwrap();
-            F::mul_once(shards[s], work, F::sub_mod(F::MODULUS, err_locs[i]));
+            let err_loc = F::prepare(F::sub_mod(F::MODULUS, err_locs[i]));
+            F::mul(shards[s], work, &err_loc);
         }
     }
 }
@@ -575,25 +576,56 @@ mod field {
         /// `sub_mod`, and must then give the same as 0: multiplying by one.
         /// (The ffts treat a skew of `MODULUS` as zero, see `butterfly`.)
         fn prepare(log_m: Self::Elem) -> Self::Mul;
-        /// x[] ^= y[] * m, for slices of the same length, a multiple of 64 bytes
-        fn mul_add(x: &mut [u8], y: &[u8], m: &Self::Mul);
-        /// out[] = input[] * m, for slices of the same length, a multiple of 64 bytes
-        fn mul(out: &mut [u8], input: &[u8], m: &Self::Mul);
-        /// out[] = input[] * exp(log_m), for a multiplier used only once.
-        fn mul_once(out: &mut [u8], input: &[u8], log_m: Self::Elem) {
-            Self::mul(out, input, &Self::prepare(log_m));
+        /// Multiplies the elements of 64 bytes of a shard by m.
+        fn mul64(input: &[u8; 64], m: &Self::Mul) -> [u8; 64];
+
+        // The kernels below take slices of the same length, a multiple of 64 bytes, and
+        // work one 64-byte block at a time, so that each pass over a block vectorizes.
+
+        /// x[] ^= y[] * m
+        fn mul_add(x: &mut [u8], y: &[u8], m: &Self::Mul) {
+            debug_assert!(x.len() == y.len() && x.len() % 64 == 0);
+            for (x, y) in x.chunks_exact_mut(64).zip(y.chunks_exact(64)) {
+                let product = Self::mul64(y.try_into().unwrap(), m);
+                for (x, p) in x.iter_mut().zip(product) {
+                    *x ^= p;
+                }
+            }
+        }
+
+        /// out[] = input[] * m
+        fn mul(out: &mut [u8], input: &[u8], m: &Self::Mul) {
+            debug_assert!(out.len() == input.len() && out.len() % 64 == 0);
+            for (out, input) in out.chunks_exact_mut(64).zip(input.chunks_exact(64)) {
+                out.copy_from_slice(&Self::mul64(input.try_into().unwrap(), m));
+            }
         }
 
         /// FFT butterfly: x[] ^= y[] * m, then y[] ^= x[]
         fn fft2(x: &mut [u8], y: &mut [u8], m: &Self::Mul) {
-            Self::mul_add(x, y, m);
-            super::slice_xor(x, y);
+            debug_assert!(x.len() == y.len() && x.len() % 64 == 0);
+            for (x, y) in x.chunks_exact_mut(64).zip(y.chunks_exact_mut(64)) {
+                let product = Self::mul64((&*y).try_into().unwrap(), m);
+                for ((x, y), p) in x.iter_mut().zip(y).zip(product) {
+                    *x ^= p;
+                    *y ^= *x;
+                }
+            }
         }
 
         /// IFFT butterfly: y[] ^= x[], then x[] ^= y[] * m
         fn ifft2(x: &mut [u8], y: &mut [u8], m: &Self::Mul) {
-            super::slice_xor(x, y);
-            Self::mul_add(x, y, m);
+            debug_assert!(x.len() == y.len() && x.len() % 64 == 0);
+            for (x, y) in x.chunks_exact_mut(64).zip(y.chunks_exact_mut(64)) {
+                // not `slice_xor`: a call per 64 bytes made the codec about 35% slower
+                for (x, y) in x.iter().zip(y.iter_mut()) {
+                    *y ^= x;
+                }
+                let product = Self::mul64((&*y).try_into().unwrap(), m);
+                for (x, p) in x.iter_mut().zip(product) {
+                    *x ^= p;
+                }
+            }
         }
     }
 }
@@ -641,57 +673,17 @@ impl Field for Gf8 {
         std::array::from_fn(|bit| mul_log(1 << bit, log_m))
     }
 
-    fn mul_add(x: &mut [u8], y: &[u8], m: &Self::Mul) {
-        debug_assert!(x.len() == y.len() && x.len() % 64 == 0);
-        for (x, y) in x.chunks_exact_mut(64).zip(y.chunks_exact(64)) {
-            let product = bitsliced_mul(y.try_into().unwrap(), m);
-            for (x, p) in x.iter_mut().zip(product) {
-                *x ^= p;
+    /// Without lookups, so that it vectorizes.
+    #[inline(always)]
+    fn mul64(input: &[u8; 64], m: &Self::Mul) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        for (bit, &product) in m.iter().enumerate() {
+            for (out, &input) in out.iter_mut().zip(input) {
+                *out ^= product & 0u8.wrapping_sub((input >> bit) & 1);
             }
         }
+        out
     }
-
-    fn mul(out: &mut [u8], input: &[u8], m: &Self::Mul) {
-        debug_assert!(out.len() == input.len() && out.len() % 64 == 0);
-        for (out, input) in out.chunks_exact_mut(64).zip(input.chunks_exact(64)) {
-            out.copy_from_slice(&bitsliced_mul(input.try_into().unwrap(), m));
-        }
-    }
-
-    // In one pass per 64 bytes, which is still vectorized.
-    fn fft2(x: &mut [u8], y: &mut [u8], m: &Self::Mul) {
-        for (x, y) in x.chunks_exact_mut(64).zip(y.chunks_exact_mut(64)) {
-            let product = bitsliced_mul((&*y).try_into().unwrap(), m);
-            for ((x, y), p) in x.iter_mut().zip(y).zip(product) {
-                *x ^= p;
-                *y ^= *x;
-            }
-        }
-    }
-
-    fn ifft2(x: &mut [u8], y: &mut [u8], m: &Self::Mul) {
-        for (x, y) in x.chunks_exact_mut(64).zip(y.chunks_exact_mut(64)) {
-            for (x, y) in x.iter().zip(y.iter_mut()) {
-                *y ^= x;
-            }
-            let product = bitsliced_mul((&*y).try_into().unwrap(), m);
-            for (x, p) in x.iter_mut().zip(product) {
-                *x ^= p;
-            }
-        }
-    }
-}
-
-/// Multiplies 64 elements without lookups, so that it vectorizes.
-#[inline(always)]
-fn bitsliced_mul(input: &[u8; 64], products: &[u8; BITS]) -> [u8; 64] {
-    let mut out = [0u8; 64];
-    for (bit, &product) in products.iter().enumerate() {
-        for (out, &input) in out.iter_mut().zip(input) {
-            *out ^= product & 0u8.wrapping_sub((input >> bit) & 1);
-        }
-    }
-    out
 }
 
 // Decimation in time (DIT) Fast Walsh-Hadamard Transform of `m` elements
@@ -1432,6 +1424,40 @@ mod tests {
 
     /// The MODULUS as a skew means multiplying by zero and needs to be handled
     /// separately, the fft only does it where this test says it can happen.
+    /// The fused butterflies against their definition: a multiply-add and a xor.
+    #[test]
+    fn butterflies_match_mul_add_and_xor() {
+        fn check<F: Field>(logs: impl Iterator<Item = F::Elem>)
+        where
+            F::Elem: std::fmt::Debug,
+        {
+            let mut rng = StdRng::seed_from_u64(3);
+            let (mut x, mut y) = (vec![0u8; 192], vec![0u8; 192]);
+            for log_m in logs {
+                rng.fill(&mut x[..]);
+                rng.fill(&mut y[..]);
+                let m = F::prepare(log_m);
+
+                let (mut fx, mut fy) = (x.clone(), y.clone());
+                F::fft2(&mut fx, &mut fy, &m);
+                let (mut ex, mut ey) = (x.clone(), y.clone());
+                F::mul_add(&mut ex, &ey, &m);
+                slice_xor(&ex, &mut ey);
+                assert!(fx == ex && fy == ey, "fft2, log_m={log_m:?}");
+
+                let (mut fx, mut fy) = (x.clone(), y.clone());
+                F::ifft2(&mut fx, &mut fy, &m);
+                let (mut ex, mut ey) = (x.clone(), y.clone());
+                slice_xor(&ex, &mut ey);
+                F::mul_add(&mut ex, &ey, &m);
+                assert!(fx == ex && fy == ey, "ifft2, log_m={log_m:?}");
+            }
+        }
+
+        check::<Gf8>(0..=u8::MAX);
+        check::<Gf16>((0..=u16::MAX).step_by(97).chain([<Gf16 as Field>::MODULUS]));
+    }
+
     #[test]
     fn fft_skew_is_modulus_only_before_powers_of_two() {
         fn check<F: Field>() {
