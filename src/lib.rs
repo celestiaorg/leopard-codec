@@ -1054,6 +1054,16 @@ mod tests {
         }
     }
 
+    /// Lumina's row shapes with 512 byte shares in the 8-bit field, against Go,
+    /// including all data shards missing.
+    #[test]
+    fn gf8_share_amounts() {
+        let mut rng = StdRng::seed_from_u64(0);
+        for k in [16, 64, 128] {
+            check_amounts(&mut rng, k, k, 512);
+        }
+    }
+
     /// Compares encoding against Go and reconstructs worst-case erasure patterns.
     fn check_amounts(
         rng: &mut impl Rng,
