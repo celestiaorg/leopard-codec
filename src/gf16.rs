@@ -86,6 +86,16 @@ impl Field for Gf16 {
     fn butterfly_simd<const FFT: bool>(x: &mut [u8], y: &mut [u8], m: &Self::Mul) -> bool {
         crate::x86::gf16_butterfly::<FFT>(x, y, m)
     }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    fn mul_simd<const ADD: bool>(x: &mut [u8], y: &[u8], m: &Self::Mul) -> bool {
+        crate::aarch64::gf16_mul::<ADD>(x, y, m)
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    fn butterfly_simd<const FFT: bool>(x: &mut [u8], y: &mut [u8], m: &Self::Mul) -> bool {
+        crate::aarch64::gf16_butterfly::<FFT>(x, y, m)
+    }
 }
 
 struct Tables {
