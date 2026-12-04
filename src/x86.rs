@@ -372,94 +372,35 @@ fn delta_swap<const S: i32>(x: __m256i, mask: i64) -> __m256i {
 #[cfg(test)]
 mod tests {
     use std::array;
-    use std::fmt::Debug;
 
     use rand::{rngs::StdRng, Rng, SeedableRng};
 
     use super::*;
-    use crate::tests::xor;
+    use crate::tests::{check_kernels, gf16_logs};
     use crate::{Field, Gf16, Gf8};
-
-    type MulKernel<F> = unsafe fn(&mut [u8], &[u8], &<F as Field>::Mul);
-    type ButterflyKernel<F> = unsafe fn(&mut [u8], &mut [u8], &<F as Field>::Mul);
-
-    fn gf16_logs() -> impl Iterator<Item = u16> {
-        (0..=u16::MAX).step_by(97).chain([1, 2, 0x5a5a, u16::MAX])
-    }
-
-    /// Each kernel against `mul64`, `mul` as `[=, ^=]` and `butterfly` as `[ifft, fft]`.
-    /// Only for kernels the CPU has.
-    fn check<F: Field>(
-        logs: impl Iterator<Item = F::Elem>,
-        mul: [MulKernel<F>; 2],
-        butterfly: [ButterflyKernel<F>; 2],
-    ) where
-        F::Elem: Debug,
-    {
-        let mut rng = StdRng::seed_from_u64(5);
-        let (mut x, mut y) = (vec![0u8; 64 * 5], vec![0u8; 64 * 5]);
-        let product = |y: &[u8], m: &F::Mul| -> Vec<u8> {
-            (y.as_chunks().0)
-                .iter()
-                .flat_map(|y| F::mul64(y, m))
-                .collect()
-        };
-
-        for log_m in logs {
-            rng.fill(&mut x[..]);
-            rng.fill(&mut y[..]);
-            let m = F::prepare(log_m);
-            let p = product(&y, &m);
-
-            let mut out = x.clone();
-            // SAFETY: the caller checked the features
-            unsafe { mul[0](&mut out, &y, &m) };
-            assert_eq!(out, p, "mul, log_m={log_m:?}");
-
-            let mut out = x.clone();
-            // SAFETY: the caller checked the features
-            unsafe { mul[1](&mut out, &y, &m) };
-            assert_eq!(out, xor(&x, &p), "mul_add, log_m={log_m:?}");
-
-            let (mut fx, mut fy) = (x.clone(), y.clone());
-            // SAFETY: the caller checked the features
-            unsafe { butterfly[1](&mut fx, &mut fy, &m) };
-            let ex = xor(&x, &p);
-            assert!(fx == ex && fy == xor(&y, &ex), "fft, log_m={log_m:?}");
-
-            let (mut fx, mut fy) = (x.clone(), y.clone());
-            // SAFETY: the caller checked the features
-            unsafe { butterfly[0](&mut fx, &mut fy, &m) };
-            let ey = xor(&x, &y);
-            assert!(
-                fx == xor(&x, &product(&ey, &m)) && fy == ey,
-                "ifft, log_m={log_m:?}"
-            );
-        }
-    }
 
     /// Every kernel of the CPU, not only the ones the dispatch picks.
     #[test]
     fn kernels_match_mul64() {
         if is_x86_feature_detected!("avx2") {
-            check::<Gf8>(
+            check_kernels::<Gf8>(
                 0..=u8::MAX,
                 [gf8_mul_avx2::<false>, gf8_mul_avx2::<true>],
                 [gf8_butterfly_avx2::<false>, gf8_butterfly_avx2::<true>],
             );
-            check::<Gf16>(
+            check_kernels::<Gf16>(
                 gf16_logs(),
                 [gf16_mul_avx2::<false>, gf16_mul_avx2::<true>],
                 [gf16_butterfly_avx2::<false>, gf16_butterfly_avx2::<true>],
             );
         }
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("gfni") {
-            check::<Gf8>(
+            check_kernels::<Gf8>(
                 0..=u8::MAX,
                 [gf8_mul_gfni::<false>, gf8_mul_gfni::<true>],
                 [gf8_butterfly_gfni::<false>, gf8_butterfly_gfni::<true>],
             );
-            check::<Gf16>(
+            check_kernels::<Gf16>(
                 gf16_logs(),
                 [gf16_mul_gfni::<false>, gf16_mul_gfni::<true>],
                 [gf16_butterfly_gfni::<false>, gf16_butterfly_gfni::<true>],
