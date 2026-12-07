@@ -8,6 +8,9 @@
 //!
 //! Reconstruction is done here with its transforms, see [`Gf16::reconstruct`].
 
+use std::sync::OnceLock;
+
+use reed_solomon_simd::engine::tables::get_log_walsh;
 use reed_solomon_simd::engine::{DefaultEngine, Engine, ShardsRefMut};
 use reed_solomon_simd::rate::{HighRateEncoder, RateEncoder};
 
@@ -58,14 +61,14 @@ impl Field for Gf16 {
             None => m + shard,
         };
 
-        let mut err_locs: Box<[u16; ORDER]> = vec![0; ORDER].try_into().expect("ORDER long");
+        let mut err_locs = vec![0; n];
         for (i, shard) in shards.iter().enumerate() {
             if shard.is_empty() {
                 err_locs[position(i)] = 1;
             }
         }
         err_locs[parity_shards..m].fill(1);
-        DefaultEngine::eval_poly(&mut err_locs, data_end);
+        eval_error_locator(&mut err_locs);
 
         let mut work_mem = vec![[0u8; 64]; n * chunks];
         let mut work = ShardsRefMut::new(n, chunks, &mut work_mem);
@@ -89,6 +92,65 @@ impl Field for Gf16 {
             }
         }
     }
+}
+
+/// Evaluates the error locator polynomial at the first `n = erasures.len()` positions,
+/// where the erasures are, the same as `Engine::eval_poly` does at all the `ORDER` ones.
+///
+/// That is `fwht(log_walsh * fwht(erasures))`, with transforms of `ORDER` elements.
+/// The erasures are zero from `n` on, so the inner transform repeats with period `n`,
+/// and only the first `n` elements of the outer one are needed. Both are then
+/// transforms of `n` elements, with `log_walsh` folded to `n` elements in between.
+fn eval_error_locator(erasures: &mut [u16]) {
+    let n = erasures.len();
+    debug_assert!(n.is_power_of_two() && n <= ORDER);
+
+    static FOLDED_LOG_WALSH: [OnceLock<Box<[u16]>>; 17] = [const { OnceLock::new() }; 17];
+    let folded = FOLDED_LOG_WALSH[n.trailing_zeros() as usize].get_or_init(|| {
+        let log_walsh = get_log_walsh();
+        (0..n)
+            .map(|i| {
+                // at most ORDER elements below 2^16, so the sum fits u32
+                let sum: u32 = log_walsh[i..].iter().step_by(n).map(|&x| x as u32).sum();
+                (sum % MODULUS as u32) as u16
+            })
+            .collect()
+    });
+
+    fwht(erasures);
+    for (e, &factor) in erasures.iter_mut().zip(folded.iter()) {
+        let product = *e as u32 * factor as u32;
+        *e = add_mod(product as u16, (product >> 16) as u16);
+    }
+    fwht(erasures);
+}
+
+/// Walsh-Hadamard transform modulo `MODULUS`, which can be returned for zero.
+fn fwht(data: &mut [u16]) {
+    let mut dist = 1;
+    while dist < data.len() {
+        for group in data.chunks_exact_mut(2 * dist) {
+            let (low, high) = group.split_at_mut(dist);
+            for (a, b) in low.iter_mut().zip(high) {
+                (*a, *b) = (add_mod(*a, *b), sub_mod(*a, *b));
+            }
+        }
+        dist *= 2;
+    }
+}
+
+// z = x + y (mod MODULUS), can return MODULUS
+#[inline]
+fn add_mod(a: u16, b: u16) -> u16 {
+    let sum = a as u32 + b as u32;
+    (sum + (sum >> 16)) as u16
+}
+
+// z = x - y (mod MODULUS), can return MODULUS
+#[inline]
+fn sub_mod(a: u16, b: u16) -> u16 {
+    let dif = (a as u32).wrapping_sub(b as u32);
+    dif.wrapping_add(dif >> 16) as u16
 }
 
 /// `work[i - width..i] ^= work[i..i + width]`, for each `i` with `width` of its lowest set bit.
@@ -133,6 +195,48 @@ mod tests {
 
     use super::*;
     use crate::is_encode_buf_overflow;
+
+    /// The error locator evaluated on `n` elements is the one of `eval_poly`.
+    #[test]
+    fn eval_error_locator_matches_eval_poly() {
+        let mut state = 1u64;
+        let mut random = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        for bits in 1..=16 {
+            let n = 1 << bits;
+            for case in 0..4 {
+                let mut expected: Box<[u16; ORDER]> = vec![0; ORDER].try_into().unwrap();
+                let mut erased = |i: usize| match case {
+                    0 => i == 0,
+                    1 => i == n - 1,
+                    2 => i % 2 == 0,
+                    _ => random() % 3 == 0,
+                };
+                for i in 0..n {
+                    if erased(i) {
+                        expected[i] = 1;
+                    }
+                }
+                let mut erasures = expected[..n].to_vec();
+
+                DefaultEngine::eval_poly(&mut expected, n);
+                eval_error_locator(&mut erasures);
+
+                for i in 0..n {
+                    assert_eq!(
+                        erasures[i] % MODULUS,
+                        expected[i] % MODULUS,
+                        "n {n} case {case} at {i}"
+                    );
+                }
+            }
+        }
+    }
 
     /// `check_params` accepts exactly the amounts the high rate codec supports,
     /// so the calls to it can't fail.
