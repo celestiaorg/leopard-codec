@@ -257,7 +257,7 @@ fn encode_inner(shards: &mut [&mut [u8]], data_shards: usize, shard_size: usize)
     // another m rows are needed if the data doesn't fit in m.
     let rows = if m < data_shards { 2 * m } else { m };
     let mut work_mem = take_work_mem(rows * shard_size);
-    let mut work: Vec<_> = work_mem[..rows * shard_size]
+    let mut work: Vec<_> = aligned(&mut work_mem, rows * shard_size)
         .chunks_exact_mut(shard_size)
         .collect();
 
@@ -404,7 +404,7 @@ fn reconstruct_inner(shards: &mut [&mut Vec<u8>], data_shards: usize, shard_size
     eval_error_locator(&mut err_locs, m + data_shards);
 
     let mut work_mem = take_work_mem(shard_size * n);
-    let mut work: Vec<_> = work_mem[..shard_size * n]
+    let mut work: Vec<_> = aligned(&mut work_mem, shard_size * n)
         .chunks_exact_mut(shard_size)
         .collect();
 
@@ -462,10 +462,15 @@ thread_local! {
     static WORK_MEM: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
 }
 
-/// Returns a buffer of at least `len` bytes, which isn't zeroed. Give it back with
-/// [`put_work_mem`] to spare the next call on the thread the allocation and its page
-/// faults.
+/// The rows of the work buffer start at this alignment, so that the vector loads and
+/// stores of a 64-byte block don't cross cache lines.
+const WORK_ALIGN: usize = 64;
+
+/// Returns a buffer with room for `len` bytes from an address aligned to [`WORK_ALIGN`],
+/// see [`aligned`], which isn't zeroed. Give it back with [`put_work_mem`] to spare the
+/// next call on the thread the allocation and its page faults.
 fn take_work_mem(len: usize) -> Vec<u8> {
+    let len = len + WORK_ALIGN - 1;
     if len > MAX_KEPT_WORK_MEM {
         return vec![0; len];
     }
@@ -477,6 +482,13 @@ fn take_work_mem(len: usize) -> Vec<u8> {
         return vec![0; len];
     }
     work_mem
+}
+
+/// The `len` bytes of a buffer from [`take_work_mem`] which start at an address aligned
+/// to [`WORK_ALIGN`].
+fn aligned(work_mem: &mut [u8], len: usize) -> &mut [u8] {
+    let start = work_mem.as_ptr().align_offset(WORK_ALIGN);
+    &mut work_mem[start..start + len]
 }
 
 /// Keeps a buffer from [`take_work_mem`] for the next call on the thread, if it is
@@ -2024,9 +2036,14 @@ mod tests {
             })
         };
 
-        for len in [576 << 10, MAX_KEPT_WORK_MEM - 64, MAX_KEPT_WORK_MEM] {
+        let slack = WORK_ALIGN - 1;
+        for len in [
+            576 << 10,
+            MAX_KEPT_WORK_MEM - 64 - slack,
+            MAX_KEPT_WORK_MEM - slack,
+        ] {
             put_work_mem(take_work_mem(len));
-            assert_eq!(kept(), len);
+            assert_eq!(kept(), len + slack);
         }
 
         put_work_mem(take_work_mem(64));
