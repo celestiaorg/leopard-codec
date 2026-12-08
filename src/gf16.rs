@@ -169,6 +169,12 @@ impl Field for Gf16 {
 /// the butterfly is then only its xor.
 fn dit4<const FFT: bool>(r: [&mut [u8]; 4], m: [Option<&&'static MulTables>; 3]) {
     #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("gfni") {
+        let m = m.map(|m| m.map_or(&[0; 4], |m| &m.affine));
+        // SAFETY: avx512f and gfni are available
+        return unsafe { crate::x86::gf16_dit4_avx512::<FFT>(r, m) };
+    }
+    #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("gfni") {
         let m = m.map(|m| m.map_or(&[0; 4], |m| &m.affine));
         // SAFETY: avx2 and gfni are available
@@ -444,6 +450,26 @@ mod tests {
             },
             "fft4",
         );
+
+        // avx2 gfni kernel, also where the avx512 one is used
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("gfni") {
+            crate::tests::check_dit4::<Gf16>(
+                &muls,
+                |fft, r, m| {
+                    let a = m.map(|m| m.map_or(&[0; 4], |m| &m.affine));
+                    // SAFETY: avx2 and gfni are available
+                    unsafe {
+                        if fft {
+                            crate::x86::gf16_dit4_gfni::<true>(r, a)
+                        } else {
+                            crate::x86::gf16_dit4_gfni::<false>(r, a)
+                        }
+                    }
+                },
+                "gfni",
+            );
+        }
 
         // avx2 kernels, also where gfni ones are used
         #[cfg(target_arch = "x86_64")]

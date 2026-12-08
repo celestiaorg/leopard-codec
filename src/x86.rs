@@ -353,3 +353,86 @@ fn dit4_loop<const FFT: bool, const W: usize>(
         }
     }
 }
+
+/// [`gf16_dit4_gfni`] with 512 bit vectors: a vector holds a whole 64 byte block, low
+/// bytes in its lower and high bytes in its upper half, so a product is two bit matrix
+/// multiplications, of the block and of its halves swapped, with a matrix per half.
+#[target_feature(enable = "avx512f,gfni")]
+pub(crate) fn gf16_dit4_avx512<const FFT: bool>(r: [&mut [u8]; 4], a: [&[u64; 4]; 3]) {
+    // `a[2i + j]` maps input byte i to output byte j: the same half takes a[0] / a[3],
+    // the swapped one a[2] / a[1]
+    let same = |a: &[u64; 4]| {
+        _mm512_set_epi64(
+            a[3] as i64,
+            a[3] as i64,
+            a[3] as i64,
+            a[3] as i64,
+            a[0] as i64,
+            a[0] as i64,
+            a[0] as i64,
+            a[0] as i64,
+        )
+    };
+    let swapped = |a: &[u64; 4]| {
+        _mm512_set_epi64(
+            a[1] as i64,
+            a[1] as i64,
+            a[1] as i64,
+            a[1] as i64,
+            a[2] as i64,
+            a[2] as i64,
+            a[2] as i64,
+            a[2] as i64,
+        )
+    };
+    let m = [
+        [same(a[0]), swapped(a[0])],
+        [same(a[1]), swapped(a[1])],
+        [same(a[2]), swapped(a[2])],
+    ];
+    let product = |i: usize, v: __m512i| {
+        let s = _mm512_shuffle_i64x2::<0x4e>(v, v);
+        _mm512_xor_si512(
+            _mm512_gf2p8affine_epi64_epi8::<0>(v, m[i][0]),
+            _mm512_gf2p8affine_epi64_epi8::<0>(s, m[i][1]),
+        )
+    };
+    let butterfly = |v: &mut [__m512i; 4], x: usize, y: usize, m: usize| {
+        if FFT {
+            v[x] = _mm512_xor_si512(v[x], product(m, v[y]));
+            v[y] = _mm512_xor_si512(v[y], v[x]);
+        } else {
+            v[y] = _mm512_xor_si512(v[y], v[x]);
+            v[x] = _mm512_xor_si512(v[x], product(m, v[y]));
+        }
+    };
+    let blocks = r.iter().map(|r| r.len()).min().unwrap_or(0) / 64;
+    let p = r.map(|r| r.as_mut_ptr());
+    for b in 0..blocks {
+        // SAFETY: each row has at least `blocks` blocks of 64 bytes, read and written
+        // unaligned; the rows don't overlap
+        unsafe {
+            let at = |row: usize| p[row].add(64 * b).cast::<__m512i>();
+            let mut v = [
+                _mm512_loadu_si512(at(0)),
+                _mm512_loadu_si512(at(1)),
+                _mm512_loadu_si512(at(2)),
+                _mm512_loadu_si512(at(3)),
+            ];
+            if FFT {
+                butterfly(&mut v, 0, 2, 2);
+                butterfly(&mut v, 1, 3, 2);
+                butterfly(&mut v, 0, 1, 0);
+                butterfly(&mut v, 2, 3, 1);
+            } else {
+                butterfly(&mut v, 0, 1, 0);
+                butterfly(&mut v, 2, 3, 1);
+                butterfly(&mut v, 0, 2, 2);
+                butterfly(&mut v, 1, 3, 2);
+            }
+            for (row, v) in v.into_iter().enumerate() {
+                _mm512_storeu_si512(at(row), v);
+            }
+        }
+    }
+}
