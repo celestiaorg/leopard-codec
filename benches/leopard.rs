@@ -62,8 +62,14 @@ fn bench_encode(c: &mut Criterion, shape: &Shape) {
             b.iter(|| leopard_codec::encode(black_box(&mut shards), k).unwrap())
         });
 
+        let mut encoder = reed_solomon_simd::ReedSolomonEncoder::new(k, k, shape.size).unwrap();
         group.bench_function(BenchmarkId::new(RS_SIMD, format!("k={k}")), |b| {
-            b.iter_with_large_drop(|| reed_solomon_simd::encode(k, k, black_box(&data)).unwrap())
+            b.iter(|| {
+                for shard in black_box(&data) {
+                    encoder.add_original_shard(shard).unwrap();
+                }
+                black_box(encoder.encode().unwrap());
+            })
         });
     }
 }
@@ -97,15 +103,13 @@ fn bench_reconstruct(c: &mut Criterion, shape: &Shape) {
         });
 
         let rs_parity = reed_solomon_simd::encode(k, k, &data).unwrap();
+        let mut decoder = reed_solomon_simd::ReedSolomonDecoder::new(k, k, shape.size).unwrap();
         group.bench_function(BenchmarkId::new(RS_SIMD, format!("k={k}")), |b| {
-            b.iter_with_large_drop(|| {
-                reed_solomon_simd::decode(
-                    k,
-                    k,
-                    iter::empty::<(usize, &[u8])>(),
-                    black_box(rs_parity.iter().enumerate()),
-                )
-                .unwrap()
+            b.iter(|| {
+                for (i, shard) in black_box(&rs_parity).iter().enumerate() {
+                    decoder.add_recovery_shard(i, shard).unwrap();
+                }
+                black_box(decoder.decode().unwrap());
             })
         });
     }

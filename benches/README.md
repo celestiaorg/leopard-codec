@@ -43,7 +43,7 @@ Throughput counts only the original data bytes (`k * shard size`, `k * k * 512` 
 Caveats:
 
 - All benchmarks are single threaded. klauspost's leopard does not split work across goroutines.
-- reed-solomon-simd is used through its stateless `encode` / `decode` functions, which allocate their output on every call; leopard-codec's encode writes into the same parity buffers each time.
+- reed-solomon-simd's `ReedSolomonEncoder` and `ReedSolomonDecoder` are created once outside the timed loop and reused: each iteration copies the input shards into them and leaves the output in their work buffer. leopard-codec's encode writes into the same parity buffers each time.
 - The Go codec is created once outside the timed loop, as rsmt2d caches it. Up to 64 total shards (`k = 16`) its default inversion cache then skips recomputing the error locator for the repeated erasure pattern, which made `Reconstruct/512B/k=16` about 13% faster when measured. leopard-codec has no such cache.
 - The 16-bit field lookup tables are built lazily on first use; the warm-up excludes that one-time cost.
 - The `eds` benchmark at `k = 512` holds a 512 MiB square.
