@@ -92,6 +92,64 @@ pub(crate) fn gf8_butterfly<const FFT: bool>(x: &mut [u8], y: &mut [u8], t: &[[u
     }
 }
 
+/// 16-bit field: two FFT (`FFT`) or IFFT layers over the 4 rows `r` in one pass, as
+/// `Field::fft4`. `t` are the tables of `[m01, m23, m02]` as in [`gf16_mul`].
+#[target_feature(enable = "neon")]
+pub(crate) fn gf16_dit4<const FFT: bool>(r: [&mut [u8]; 4], t: [&[[u8; 16]; 8]; 3]) {
+    let t = [tables(t[0]), tables(t[1]), tables(t[2])];
+    dit4_loop::<FFT>(r, |i, v| gf16_product(v, &t[i]));
+}
+
+/// 8-bit field: [`gf16_dit4`] with the tables of `[m01, m23, m02]` as in [`gf8_mul`].
+#[target_feature(enable = "neon")]
+pub(crate) fn gf8_dit4<const FFT: bool>(r: [&mut [u8]; 4], t: [&[[u8; 16]; 2]; 3]) {
+    let t = [tables(t[0]), tables(t[1]), tables(t[2])];
+    dit4_loop::<FFT>(r, |i, v| v.map(|v| gf8_product(v, &t[i])));
+}
+
+/// 64 byte blocks of each of the 4 rows are loaded once, go through both layers in
+/// registers and are stored once. `product(i, v)` multiplies by multiplier `i` of
+/// `[m01, m23, m02]`.
+#[inline]
+#[target_feature(enable = "neon")]
+fn dit4_loop<const FFT: bool>(
+    r: [&mut [u8]; 4],
+    product: impl Fn(usize, [uint8x16_t; 4]) -> [uint8x16_t; 4],
+) {
+    let butterfly = |v: &mut [[uint8x16_t; 4]; 4], x: usize, y: usize, m: usize| {
+        if FFT {
+            v[x] = xor(v[x], product(m, v[y]));
+            v[y] = xor(v[y], v[x]);
+        } else {
+            v[y] = xor(v[y], v[x]);
+            v[x] = xor(v[x], product(m, v[y]));
+        }
+    };
+    let [r0, r1, r2, r3] = r;
+    let rows = r0.as_chunks_mut::<64>().0.iter_mut();
+    let rows = rows.zip(r1.as_chunks_mut::<64>().0.iter_mut());
+    let rows = rows.zip(r2.as_chunks_mut::<64>().0.iter_mut());
+    let rows = rows.zip(r3.as_chunks_mut::<64>().0.iter_mut());
+    for (((a, b), c), d) in rows {
+        let mut v = [load(a), load(b), load(c), load(d)];
+        if FFT {
+            butterfly(&mut v, 0, 2, 2);
+            butterfly(&mut v, 1, 3, 2);
+            butterfly(&mut v, 0, 1, 0);
+            butterfly(&mut v, 2, 3, 1);
+        } else {
+            butterfly(&mut v, 0, 1, 0);
+            butterfly(&mut v, 2, 3, 1);
+            butterfly(&mut v, 0, 2, 2);
+            butterfly(&mut v, 1, 3, 2);
+        }
+        store(a, v[0]);
+        store(b, v[1]);
+        store(c, v[2]);
+        store(d, v[3]);
+    }
+}
+
 #[target_feature(enable = "neon")]
 fn load(bytes: &[u8; 64]) -> [uint8x16_t; 4] {
     // SAFETY: 4 vectors of 16 bytes fit in 64 bytes

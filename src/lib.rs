@@ -796,12 +796,17 @@ fn gf8_dit4<const FFT: bool>(r: [&mut [u8]; 4], m: [Option<&&'static Gf8Mul>; 3]
         // SAFETY: avx2 and gfni are available
         return unsafe { x86::gf8_dit4_gfni::<FFT>(r, m.map(|m| m.map_or(0, |m| m.affine))) };
     }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    const ZERO: [[u8; 16]; 2] = [[0; 16]; 2];
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") {
-        const ZERO: [[u8; 16]; 2] = [[0; 16]; 2];
         // SAFETY: avx2 is available
         return unsafe { x86::gf8_dit4::<FFT>(r, m.map(|m| m.map_or(&ZERO, |m| &m.nibbles))) };
     }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: neon is enabled on all aarch64 targets
+    return unsafe { aarch64::gf8_dit4::<FFT>(r, m.map(|m| m.map_or(&ZERO, |m| &m.nibbles))) };
+    #[cfg(not(target_arch = "aarch64"))]
     dit4_by_pairs::<Gf8, FFT>(r, m)
 }
 

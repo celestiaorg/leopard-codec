@@ -186,6 +186,12 @@ fn dit4<const FFT: bool>(r: [&mut [u8]; 4], m: [Option<&&'static MulTables>; 3])
         // SAFETY: avx2 is available
         return unsafe { crate::x86::gf16_dit4::<FFT>(r, m) };
     }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: neon is enabled on all aarch64 targets
+    return unsafe {
+        crate::aarch64::gf16_dit4::<FFT>(r, m.map(|m| m.map_or(&[[0; 16]; 8], |m| &m.shuffle)))
+    };
+    #[cfg(not(target_arch = "aarch64"))]
     crate::dit4_by_pairs::<Gf16, FFT>(r, m)
 }
 
