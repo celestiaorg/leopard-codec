@@ -568,6 +568,41 @@ trait Field {
         slice_xor(x, y);
         Self::mul_add(x, y, m);
     }
+
+    /// Two FFT layers over 4 rows: `m02` on rows (0, 2) and (1, 3), then `m01` on (0, 1)
+    /// and `m23` on (2, 3). `None` means only the xor.
+    fn fft4(r: [&mut [u8]; 4], m: [Option<&Self::Mul>; 3]) {
+        dit4_by_pairs::<Self, true>(r, m);
+    }
+
+    /// Two IFFT layers over 4 rows: `m01` on rows (0, 1) and `m23` on (2, 3), then `m02`
+    /// on (0, 2) and (1, 3). `m` as in [`Field::fft4`].
+    fn ifft4(r: [&mut [u8]; 4], m: [Option<&Self::Mul>; 3]) {
+        dit4_by_pairs::<Self, false>(r, m);
+    }
+}
+
+/// [`Field::fft4`] / [`Field::ifft4`] as 2-way butterflies, one pass over two rows each.
+/// `m` is `[m01, m23, m02]`.
+fn dit4_by_pairs<F: Field + ?Sized, const FFT: bool>(r: [&mut [u8]; 4], m: [Option<&F::Mul>; 3]) {
+    let [r0, r1, r2, r3] = r;
+    let [m01, m23, m02] = m;
+    let butterfly = |x: &mut [u8], y: &mut [u8], m: Option<&F::Mul>| match m {
+        Some(m) if FFT => F::fft2(x, y, m),
+        Some(m) => F::ifft2(x, y, m),
+        None => slice_xor(x, y),
+    };
+    if FFT {
+        butterfly(r0, r2, m02);
+        butterfly(r1, r3, m02);
+        butterfly(r0, r1, m01);
+        butterfly(r2, r3, m23);
+    } else {
+        butterfly(r0, r1, m01);
+        butterfly(r2, r3, m23);
+        butterfly(r0, r2, m02);
+        butterfly(r1, r3, m02);
+    }
 }
 
 /// The multiplier of a butterfly, `None` if it is exp(MODULUS), which means only xor.
@@ -706,6 +741,14 @@ impl Field for Gf8 {
         }
     }
 
+    fn fft4(r: [&mut [u8]; 4], m: [Option<&Self::Mul>; 3]) {
+        gf8_dit4::<true>(r, m);
+    }
+
+    fn ifft4(r: [&mut [u8]; 4], m: [Option<&Self::Mul>; 3]) {
+        gf8_dit4::<false>(r, m);
+    }
+
     fn ifft2(x: &mut [u8], y: &mut [u8], m: &Self::Mul) {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("gfni") {
@@ -739,6 +782,23 @@ impl Field for Gf8 {
             }
         }
     }
+}
+
+/// [`Field::fft4`] / [`Field::ifft4`] of the 8-bit field. A missing multiplier is a
+/// multiplication by 0: the butterfly is then only its xor.
+fn gf8_dit4<const FFT: bool>(r: [&mut [u8]; 4], m: [Option<&&'static Gf8Mul>; 3]) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("gfni") {
+        // SAFETY: avx2 and gfni are available
+        return unsafe { x86::gf8_dit4_gfni::<FFT>(r, m.map(|m| m.map_or(0, |m| m.affine))) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        const ZERO: [[u8; 16]; 2] = [[0; 16]; 2];
+        // SAFETY: avx2 is available
+        return unsafe { x86::gf8_dit4::<FFT>(r, m.map(|m| m.map_or(&ZERO, |m| &m.nibbles))) };
+    }
+    dit4_by_pairs::<Gf8, FFT>(r, m)
 }
 
 /// The ways to multiply by one constant in the 8-bit field.
@@ -989,35 +1049,23 @@ fn ifft_dit4<F: Field>(
     if work[0].is_empty() {
         return;
     }
+    F::ifft4(
+        rows4(work, dist),
+        [m01.as_ref(), m23.as_ref(), m02.as_ref()],
+    );
+}
 
-    // TODO: support AVX2 if enabled
-    // No simd version
-
+/// Rows 0, `dist`, `2 * dist` and `3 * dist` of `work`.
+fn rows4<'a>(work: &'a mut [&mut [u8]], dist: usize) -> [&'a mut [u8]; 4] {
     let (dist0, dist1) = work.split_at_mut(dist);
     let (dist1, dist2) = dist1.split_at_mut(dist);
     let (dist2, dist3) = dist2.split_at_mut(dist);
-
-    // First layer:
-    if let Some(m) = m01 {
-        ifft_dit2::<F>(dist0[0], dist1[0], m);
-    } else {
-        slice_xor(&*dist0[0], dist1[0]);
-    }
-
-    if let Some(m) = m23 {
-        ifft_dit2::<F>(dist2[0], dist3[0], m);
-    } else {
-        slice_xor(&*dist2[0], dist3[0]);
-    }
-
-    // Second layer:
-    if let Some(m) = m02 {
-        ifft_dit2::<F>(dist0[0], dist2[0], m);
-        ifft_dit2::<F>(dist1[0], dist3[0], m);
-    } else {
-        slice_xor(&*dist0[0], dist2[0]);
-        slice_xor(&*dist1[0], dist3[0]);
-    }
+    [
+        &mut *dist0[0],
+        &mut *dist1[0],
+        &mut *dist2[0],
+        &mut *dist3[0],
+    ]
 }
 
 fn ifft_dit2<F: Field>(x: &mut [u8], y: &mut [u8], m: &F::Mul) {
@@ -1091,36 +1139,10 @@ fn fft_dit4<F: Field>(
     if work[0].is_empty() {
         return;
     }
-
-    // TODO: support AVX2 if enabled
-    // No simd version
-
-    // First layer:
-    let (dist0, dist1) = work.split_at_mut(dist);
-    let (dist1, dist2) = dist1.split_at_mut(dist);
-    let (dist2, dist3) = dist2.split_at_mut(dist);
-
-    // First layer:
-    if let Some(m) = m02 {
-        fft_dit2::<F>(dist0[0], dist2[0], m);
-        fft_dit2::<F>(dist1[0], dist3[0], m);
-    } else {
-        slice_xor(&*dist0[0], dist2[0]);
-        slice_xor(&*dist1[0], dist3[0]);
-    }
-
-    // Second layer:
-    if let Some(m) = m01 {
-        fft_dit2::<F>(dist0[0], dist1[0], m);
-    } else {
-        slice_xor(&*dist0[0], dist1[0]);
-    }
-
-    if let Some(m) = m23 {
-        fft_dit2::<F>(dist2[0], dist3[0], m);
-    } else {
-        slice_xor(&*dist2[0], dist3[0]);
-    }
+    F::fft4(
+        rows4(work, dist),
+        [m01.as_ref(), m23.as_ref(), m02.as_ref()],
+    );
 }
 
 // 2-way butterfly forward
@@ -1554,6 +1576,79 @@ mod tests {
 
     /// The 8-bit kernels used on this machine and the bit-sliced ones against the
     /// multiplication table.
+    /// `fused` against [`dit4_by_pairs`], for triples of the multipliers `muls`.
+    pub(crate) fn check_dit4<F: Field>(
+        muls: &[Option<F::Mul>],
+        fused: impl Fn(bool, [&mut [u8]; 4], [Option<&F::Mul>; 3]),
+        name: &str,
+    ) {
+        let mut rng = StdRng::seed_from_u64(0);
+        for i in 0..muls.len() {
+            let m = [0, 1, 2].map(|j| muls[(i + 3 * j) % muls.len()].as_ref());
+            for fft in [true, false] {
+                let rows = random_shards(&mut rng, 4, 512);
+                let mut expected = rows.clone();
+                let [a, b, c, d] = &mut expected[..] else {
+                    unreachable!()
+                };
+                if fft {
+                    dit4_by_pairs::<F, true>([a, b, c, d], m);
+                } else {
+                    dit4_by_pairs::<F, false>([a, b, c, d], m);
+                }
+                let mut got = rows.clone();
+                let [a, b, c, d] = &mut got[..] else {
+                    unreachable!()
+                };
+                fused(fft, [a, b, c, d], m);
+                assert_eq!(got, expected, "{name} fft={fft} triple {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn gf8_dit4_matches_pairs() {
+        let muls: Vec<_> = std::iter::once(None)
+            .chain(
+                (0..=u8::MAX)
+                    .step_by(5)
+                    .map(|log_m| Some(Gf8::prepare(log_m))),
+            )
+            .collect();
+        check_dit4::<Gf8>(
+            &muls,
+            |fft, r, m| {
+                if fft {
+                    Gf8::fft4(r, m)
+                } else {
+                    Gf8::ifft4(r, m)
+                }
+            },
+            "fft4",
+        );
+
+        // avx2 kernels, also where gfni ones are used
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            let zero = [[0; 16]; 2];
+            check_dit4::<Gf8>(
+                &muls,
+                |fft, r, m| {
+                    let t = m.map(|m| m.map_or(&zero, |m| &m.nibbles));
+                    // SAFETY: avx2 is available
+                    unsafe {
+                        if fft {
+                            x86::gf8_dit4::<true>(r, t)
+                        } else {
+                            x86::gf8_dit4::<false>(r, t)
+                        }
+                    }
+                },
+                "avx2",
+            );
+        }
+    }
+
     #[test]
     fn gf8_kernels_match_table() {
         let mut rng = StdRng::seed_from_u64(0);

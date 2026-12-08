@@ -95,6 +95,14 @@ impl Field for Gf16 {
         }
     }
 
+    fn fft4(r: [&mut [u8]; 4], m: [Option<&Self::Mul>; 3]) {
+        dit4::<true>(r, m);
+    }
+
+    fn ifft4(r: [&mut [u8]; 4], m: [Option<&Self::Mul>; 3]) {
+        dit4::<false>(r, m);
+    }
+
     fn ifft2(x: &mut [u8], y: &mut [u8], m: &Self::Mul) {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("gfni") {
@@ -155,6 +163,24 @@ impl Field for Gf16 {
         #[cfg(not(target_arch = "aarch64"))]
         mul_bitsliced(out, input, log_m);
     }
+}
+
+/// [`Field::fft4`] / [`Field::ifft4`]. A missing multiplier is a multiplication by 0:
+/// the butterfly is then only its xor.
+fn dit4<const FFT: bool>(r: [&mut [u8]; 4], m: [Option<&&'static MulTables>; 3]) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("gfni") {
+        let m = m.map(|m| m.map_or(&[0; 4], |m| &m.affine));
+        // SAFETY: avx2 and gfni are available
+        return unsafe { crate::x86::gf16_dit4_gfni::<FFT>(r, m) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        let m = m.map(|m| m.map_or(&[[0; 16]; 8], |m| &m.shuffle));
+        // SAFETY: avx2 is available
+        return unsafe { crate::x86::gf16_dit4::<FFT>(r, m) };
+    }
+    crate::dit4_by_pairs::<Gf16, FFT>(r, m)
 }
 
 /// `out[] = input[] * exp(log_m)` bit-sliced: needs only the 16 products of the
@@ -396,6 +422,49 @@ mod tests {
         let mut x = x.to_vec();
         mul_with(&mut x, y, &m.bytes, |x, p| *x ^= p);
         x
+    }
+
+    #[test]
+    fn dit4_matches_pairs() {
+        let muls: Vec<_> = std::iter::once(None)
+            .chain(
+                (0..=MODULUS)
+                    .step_by(1997)
+                    .map(|log_m| Some(Gf16::prepare(log_m))),
+            )
+            .collect();
+        crate::tests::check_dit4::<Gf16>(
+            &muls,
+            |fft, r, m| {
+                if fft {
+                    Gf16::fft4(r, m)
+                } else {
+                    Gf16::ifft4(r, m)
+                }
+            },
+            "fft4",
+        );
+
+        // avx2 kernels, also where gfni ones are used
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            let zero = [[0; 16]; 8];
+            crate::tests::check_dit4::<Gf16>(
+                &muls,
+                |fft, r, m| {
+                    let t = m.map(|m| m.map_or(&zero, |m| &m.shuffle));
+                    // SAFETY: avx2 is available
+                    unsafe {
+                        if fft {
+                            crate::x86::gf16_dit4::<true>(r, t)
+                        } else {
+                            crate::x86::gf16_dit4::<false>(r, t)
+                        }
+                    }
+                },
+                "avx2",
+            );
+        }
     }
 
     /// The kernels used on this machine against the scalar byte tables and bit slicing.

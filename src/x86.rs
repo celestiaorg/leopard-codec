@@ -27,14 +27,14 @@ pub(crate) fn gf16_butterfly<const FFT: bool>(x: &mut [u8], y: &mut [u8], t: &[[
 /// [`gf16_mul`] with bit matrices: `a[2 * i + j]` maps input byte `i` to output byte `j`.
 #[target_feature(enable = "avx2,gfni")]
 pub(crate) fn gf16_mul_gfni<const ADD: bool>(x: &mut [u8], y: &[u8], a: &[u64; 4]) {
-    let a = a.map(|a| _mm256_set1_epi64x(a as i64));
+    let a = splat(a);
     gf16_mul_loop::<ADD>(x, y, |lo, hi| gf16_affine(lo, hi, &a));
 }
 
 /// [`gf16_butterfly`] with bit matrices as in [`gf16_mul_gfni`].
 #[target_feature(enable = "avx2,gfni")]
 pub(crate) fn gf16_butterfly_gfni<const FFT: bool>(x: &mut [u8], y: &mut [u8], a: &[u64; 4]) {
-    let a = a.map(|a| _mm256_set1_epi64x(a as i64));
+    let a = splat(a);
     gf16_butterfly_loop::<FFT>(x, y, |lo, hi| gf16_affine(lo, hi, &a));
 }
 
@@ -205,13 +205,29 @@ fn gf8_butterfly_loop<const FFT: bool>(
 }
 
 /// 16 byte tables repeated in both 128 bit lanes, for byte shuffles.
+///
+/// Written without closures: a closure doesn't inherit `avx2`, and its intrinsics then
+/// become calls.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn broadcast<const N: usize>(t: &[[u8; 16]; N]) -> [__m256i; N] {
-    // SAFETY: each table is 16 bytes, read unaligned
-    core::array::from_fn(|i| unsafe {
-        _mm256_broadcastsi128_si256(_mm_loadu_si128(t[i].as_ptr().cast()))
-    })
+    let mut v = [_mm256_setzero_si256(); N];
+    for (v, t) in v.iter_mut().zip(t) {
+        // SAFETY: each table is 16 bytes, read unaligned
+        *v = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(t.as_ptr().cast()) });
+    }
+    v
+}
+
+/// Each bit matrix in all four 64 bit lanes, without closures as [`broadcast`].
+#[inline]
+#[target_feature(enable = "avx2")]
+fn splat(a: &[u64; 4]) -> [__m256i; 4] {
+    let mut v = [_mm256_setzero_si256(); 4];
+    for (v, &a) in v.iter_mut().zip(a) {
+        *v = _mm256_set1_epi64x(a as i64);
+    }
+    v
 }
 
 /// Low and high bytes of the products of 32 elements, by nibble shuffles.
@@ -253,4 +269,87 @@ fn gf8_shuffle(v: __m256i, t: &[__m256i; 2]) -> __m256i {
     let lo = _mm256_shuffle_epi8(t[0], _mm256_and_si256(v, mask));
     let hi = _mm256_shuffle_epi8(t[1], _mm256_and_si256(_mm256_srli_epi64(v, 4), mask));
     _mm256_xor_si256(lo, hi)
+}
+
+/// 16-bit field: two FFT (`FFT`) or IFFT layers over the 4 rows `r` in one pass, as
+/// `Field::fft4`. `t` are the tables of `[m01, m23, m02]` as in [`gf16_mul`].
+#[target_feature(enable = "avx2")]
+pub(crate) fn gf16_dit4<const FFT: bool>(r: [&mut [u8]; 4], t: [&[[u8; 16]; 8]; 3]) {
+    let t = [broadcast(t[0]), broadcast(t[1]), broadcast(t[2])];
+    dit4_loop::<FFT, 2>(r, |i, [lo, hi]| gf16_shuffle(lo, hi, &t[i]));
+}
+
+/// [`gf16_dit4`] with the bit matrices of `[m01, m23, m02]` as in [`gf16_mul_gfni`].
+#[target_feature(enable = "avx2,gfni")]
+pub(crate) fn gf16_dit4_gfni<const FFT: bool>(r: [&mut [u8]; 4], a: [&[u64; 4]; 3]) {
+    let a = [splat(a[0]), splat(a[1]), splat(a[2])];
+    dit4_loop::<FFT, 2>(r, |i, [lo, hi]| gf16_affine(lo, hi, &a[i]));
+}
+
+/// 8-bit field: [`gf16_dit4`] with the tables of `[m01, m23, m02]` as in [`gf8_mul`].
+#[target_feature(enable = "avx2")]
+pub(crate) fn gf8_dit4<const FFT: bool>(r: [&mut [u8]; 4], t: [&[[u8; 16]; 2]; 3]) {
+    let t = [broadcast(t[0]), broadcast(t[1]), broadcast(t[2])];
+    dit4_loop::<FFT, 1>(r, |i, [v]| [gf8_shuffle(v, &t[i])]);
+}
+
+/// [`gf8_dit4`] with the bit matrices of `[m01, m23, m02]`.
+#[target_feature(enable = "avx2,gfni")]
+pub(crate) fn gf8_dit4_gfni<const FFT: bool>(r: [&mut [u8]; 4], a: [u64; 3]) {
+    let a = [
+        _mm256_set1_epi64x(a[0] as i64),
+        _mm256_set1_epi64x(a[1] as i64),
+        _mm256_set1_epi64x(a[2] as i64),
+    ];
+    dit4_loop::<FFT, 1>(r, |i, [v]| [_mm256_gf2p8affine_epi64_epi8::<0>(v, a[i])]);
+}
+
+/// Blocks of `W` vectors of each of the 4 rows are loaded once, go through both layers
+/// in registers and are stored once. `product(i, v)` multiplies by multiplier `i` of
+/// `[m01, m23, m02]`.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn dit4_loop<const FFT: bool, const W: usize>(
+    r: [&mut [u8]; 4],
+    product: impl Fn(usize, [__m256i; W]) -> [__m256i; W],
+) {
+    let blocks = r.iter().map(|r| r.len()).min().unwrap_or(0) / (32 * W);
+    let p = r.map(|r| r.as_mut_ptr());
+    let xor =
+        |a: [__m256i; W], b: [__m256i; W]| core::array::from_fn(|k| _mm256_xor_si256(a[k], b[k]));
+    let butterfly = |v: &mut [[__m256i; W]; 4], x: usize, y: usize, m: usize| {
+        if FFT {
+            v[x] = xor(v[x], product(m, v[y]));
+            v[y] = xor(v[y], v[x]);
+        } else {
+            v[y] = xor(v[y], v[x]);
+            v[x] = xor(v[x], product(m, v[y]));
+        }
+    };
+    for b in 0..blocks {
+        // SAFETY: each row has at least `blocks` blocks of 32 * W bytes, read and written
+        // unaligned; the rows don't overlap
+        unsafe {
+            let at = |row: usize, k: usize| p[row].add(32 * (W * b + k)).cast::<__m256i>();
+            let mut v: [[__m256i; W]; 4] = core::array::from_fn(|row| {
+                core::array::from_fn(|k| _mm256_loadu_si256(at(row, k)))
+            });
+            if FFT {
+                butterfly(&mut v, 0, 2, 2);
+                butterfly(&mut v, 1, 3, 2);
+                butterfly(&mut v, 0, 1, 0);
+                butterfly(&mut v, 2, 3, 1);
+            } else {
+                butterfly(&mut v, 0, 1, 0);
+                butterfly(&mut v, 2, 3, 1);
+                butterfly(&mut v, 0, 2, 2);
+                butterfly(&mut v, 1, 3, 2);
+            }
+            for (row, v) in v.iter().enumerate() {
+                for (k, &v) in v.iter().enumerate() {
+                    _mm256_storeu_si256(at(row, k), v);
+                }
+            }
+        }
+    }
 }
