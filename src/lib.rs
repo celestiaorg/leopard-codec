@@ -374,15 +374,17 @@ fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, 
             .collect();
         ifft_dit_decoder::<F>(m + data_shards, &mut work, n, F::fft_skew(), &mut zero);
 
-        // work <- FormalDerivative(work, n)
+        // work <- FormalDerivative(work, n), each step one xor over contiguous rows
+        drop(work);
         for i in 1..n {
             let width = ((i ^ (i - 1)) + 1) >> 1;
-            let (output, input) = work.split_at_mut(i);
-            slices_xor(
-                &mut output[i - width..],
-                input.iter_mut().map(|elem| &**elem),
+            let (output, input) = work_mem.split_at_mut(i * shard_size);
+            slice_xor(
+                &input[..width * shard_size],
+                &mut output[(i - width) * shard_size..],
             );
         }
+        let mut work: Vec<_> = work_mem.chunks_exact_mut(shard_size).collect();
 
         // work <- FFT(work, n, 0) truncated to m + dataShards
         // only the rows of missing shards are needed
