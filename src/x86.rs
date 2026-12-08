@@ -361,34 +361,10 @@ fn dit4_loop<const FFT: bool, const W: usize>(
 pub(crate) fn gf16_dit4_avx512<const FFT: bool>(r: [&mut [u8]; 4], a: [&[u64; 4]; 3]) {
     // `a[2i + j]` maps input byte i to output byte j: the same half takes a[0] / a[3],
     // the swapped one a[2] / a[1]
-    let same = |a: &[u64; 4]| {
-        _mm512_set_epi64(
-            a[3] as i64,
-            a[3] as i64,
-            a[3] as i64,
-            a[3] as i64,
-            a[0] as i64,
-            a[0] as i64,
-            a[0] as i64,
-            a[0] as i64,
-        )
-    };
-    let swapped = |a: &[u64; 4]| {
-        _mm512_set_epi64(
-            a[1] as i64,
-            a[1] as i64,
-            a[1] as i64,
-            a[1] as i64,
-            a[2] as i64,
-            a[2] as i64,
-            a[2] as i64,
-            a[2] as i64,
-        )
-    };
     let m = [
-        [same(a[0]), swapped(a[0])],
-        [same(a[1]), swapped(a[1])],
-        [same(a[2]), swapped(a[2])],
+        [halves(a[0][0], a[0][3]), halves(a[0][2], a[0][1])],
+        [halves(a[1][0], a[1][3]), halves(a[1][2], a[1][1])],
+        [halves(a[2][0], a[2][3]), halves(a[2][2], a[2][1])],
     ];
     let product = |i: usize, v: __m512i| {
         let s = _mm512_shuffle_i64x2::<0x4e>(v, v);
@@ -435,4 +411,12 @@ pub(crate) fn gf16_dit4_avx512<const FFT: bool>(r: [&mut [u8]; 4], a: [&[u64; 4]
             }
         }
     }
+}
+
+/// Bit matrix `lo` in the lower and `hi` in the upper four 64 bit lanes.
+#[inline]
+#[target_feature(enable = "avx512f")]
+fn halves(lo: u64, hi: u64) -> __m512i {
+    let (lo, hi) = (lo as i64, hi as i64);
+    _mm512_set_epi64(hi, hi, hi, hi, lo, lo, lo, lo)
 }
