@@ -147,9 +147,12 @@ impl Field for Gf16 {
     fn mul_once(out: &mut [u8], input: &[u8], log_m: u16) {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("gfni") {
-            let affine = bit_matrices(&nibble_products(log_m));
+            // kept: reconstruct uses the same few error locator values for each erasure pattern
+            static AFFINE: [OnceLock<[u64; 4]>; ORDER] = [const { OnceLock::new() }; ORDER];
+            let affine =
+                AFFINE[log_m as usize].get_or_init(|| bit_matrices(&nibble_products(log_m)));
             // SAFETY: avx2 and gfni are available
-            return unsafe { crate::x86::gf16_mul_gfni::<false>(out, input, &affine) };
+            return unsafe { crate::x86::gf16_mul_gfni::<false>(out, input, affine) };
         }
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") {
