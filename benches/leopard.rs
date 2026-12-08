@@ -21,6 +21,8 @@ const LARGE_SHARD_KS: [usize; 2] = [32, 512];
 
 const LEOPARD: &str = "leopard-codec";
 const RS_SIMD: &str = "reed-solomon-simd";
+/// reed-solomon-simd with its encoder or decoder kept across calls, its best case.
+const RS_SIMD_REUSED: &str = "reed-solomon-simd-reused";
 
 fn random_shards(count: usize, size: usize) -> Vec<Vec<u8>> {
     let mut rng = StdRng::seed_from_u64(count as u64 ^ size as u64);
@@ -59,6 +61,17 @@ fn bench_encode(c: &mut Criterion, size: usize, ks: &[usize]) {
 
         group.bench_function(BenchmarkId::new(RS_SIMD, format!("k={k}")), |b| {
             b.iter(|| reed_solomon_simd::encode(k, k, black_box(&data)).unwrap())
+        });
+
+        let mut encoder = reed_solomon_simd::ReedSolomonEncoder::new(k, k, size).unwrap();
+        group.bench_function(BenchmarkId::new(RS_SIMD_REUSED, format!("k={k}")), |b| {
+            b.iter(|| {
+                for shard in black_box(&data) {
+                    encoder.add_original_shard(shard).unwrap();
+                }
+                let result = encoder.encode().unwrap();
+                black_box(result.recovery_iter().count())
+            })
         });
     }
 }
@@ -105,6 +118,17 @@ fn bench_reconstruct(c: &mut Criterion, size: usize, ks: &[usize]) {
                 .unwrap()
             })
         });
+
+        let mut decoder = reed_solomon_simd::ReedSolomonDecoder::new(k, k, size).unwrap();
+        group.bench_function(BenchmarkId::new(RS_SIMD_REUSED, format!("k={k}")), |b| {
+            b.iter(|| {
+                for (i, shard) in black_box(&parity).iter().enumerate() {
+                    decoder.add_recovery_shard(i, shard).unwrap();
+                }
+                let result = decoder.decode().unwrap();
+                black_box(result.restored_original_iter().count())
+            })
+        });
     }
 }
 
@@ -132,8 +156,9 @@ fn bench_reconstruct_one(c: &mut Criterion) {
     }
 }
 
-/// Copy of lumina's `ExtendedDataSquare::from_ods` without the share types.
-fn extend_ods(mut ods: Vec<Vec<u8>>, k: usize) -> Vec<Vec<u8>> {
+/// The square of lumina's `ExtendedDataSquare::from_ods` without the share types:
+/// the ODS in the top left quadrant, zeroed shares elsewhere.
+fn eds_layout(mut ods: Vec<Vec<u8>>, k: usize) -> Vec<Vec<u8>> {
     let width = 2 * k;
     let mut eds = Vec::with_capacity(width * width);
     for _ in 0..k {
@@ -143,7 +168,14 @@ fn extend_ods(mut ods: Vec<Vec<u8>>, k: usize) -> Vec<Vec<u8>> {
         }
     }
     eds.resize(width * width, vec![0; SHARE_SIZE]);
+    eds
+}
 
+/// The encoding part of lumina's `ExtendedDataSquare::from_ods`, on a square laid out
+/// by [`eds_layout`]. Allocating the square is left out of the timing: it depends on the
+/// allocator's state more than on the codec.
+fn extend_ods(mut eds: Vec<Vec<u8>>, k: usize) -> Vec<Vec<u8>> {
+    let width = 2 * k;
     for row in eds.chunks_mut(width).take(k) {
         leopard_codec::encode(row, k).unwrap();
     }
@@ -153,6 +185,37 @@ fn extend_ods(mut ods: Vec<Vec<u8>>, k: usize) -> Vec<Vec<u8>> {
     }
     for row in eds.chunks_mut(width).skip(k) {
         leopard_codec::encode(row, k).unwrap();
+    }
+
+    eds
+}
+
+/// [`extend_ods`] with reed-solomon-simd as the encoder, kept across all rows and columns.
+/// Its parity differs from leopard's; only the time is compared.
+fn extend_ods_rs_simd(
+    mut eds: Vec<Vec<u8>>,
+    k: usize,
+    encoder: &mut reed_solomon_simd::ReedSolomonEncoder,
+) -> Vec<Vec<u8>> {
+    let width = 2 * k;
+
+    let mut encode = |shards: &mut [&mut Vec<u8>]| {
+        for shard in &shards[..k] {
+            encoder.add_original_shard(&shard[..]).unwrap();
+        }
+        let result = encoder.encode().unwrap();
+        for (shard, parity) in shards[k..].iter_mut().zip(result.recovery_iter()) {
+            shard.copy_from_slice(parity);
+        }
+    };
+    for row in eds.chunks_mut(width).take(k) {
+        encode(&mut row.iter_mut().collect::<Vec<_>>());
+    }
+    for col in 0..k {
+        encode(&mut eds.iter_mut().skip(col).step_by(width).collect::<Vec<_>>());
+    }
+    for row in eds.chunks_mut(width).skip(k) {
+        encode(&mut row.iter_mut().collect::<Vec<_>>());
     }
 
     eds
@@ -168,8 +231,17 @@ fn bench_eds(c: &mut Criterion) {
 
         group.bench_function(BenchmarkId::new(LEOPARD, format!("k={k}")), |b| {
             b.iter_batched(
-                || ods.clone(),
-                |ods| extend_ods(black_box(ods), k),
+                || eds_layout(ods.clone(), k),
+                |eds| extend_ods(black_box(eds), k),
+                BatchSize::PerIteration,
+            )
+        });
+
+        let mut encoder = reed_solomon_simd::ReedSolomonEncoder::new(k, k, SHARE_SIZE).unwrap();
+        group.bench_function(BenchmarkId::new(RS_SIMD_REUSED, format!("k={k}")), |b| {
+            b.iter_batched(
+                || eds_layout(ods.clone(), k),
+                |eds| extend_ods_rs_simd(black_box(eds), k, &mut encoder),
                 BatchSize::PerIteration,
             )
         });
