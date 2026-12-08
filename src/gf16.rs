@@ -28,8 +28,10 @@ impl Field for Gf16 {
         &TABLES.fft_skew
     }
 
-    fn log_walsh() -> &'static [u16] {
-        &TABLES.log_walsh
+    fn log_walsh(n: usize) -> &'static [u16] {
+        static FOLDED: [OnceLock<Vec<u16>>; BITS + 1] = [const { OnceLock::new() }; BITS + 1];
+        FOLDED[n.trailing_zeros() as usize]
+            .get_or_init(|| crate::fold::<Self>(&TABLES.log_walsh, n))
     }
 
     fn add_mod(a: u16, b: u16) -> u16 {

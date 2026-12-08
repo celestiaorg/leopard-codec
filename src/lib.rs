@@ -329,14 +329,7 @@ fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, 
     // only depend on the sums of its inputs which are equal modulo n.
     fwht::<F>(&mut err_locs, n, m + data_shards);
 
-    let mut log_walsh = F::log_walsh().chunks_exact(n);
-    let mut folded = log_walsh.next().unwrap().to_vec();
-    for chunk in log_walsh {
-        for (folded, &log_walsh) in folded.iter_mut().zip(chunk) {
-            *folded = F::add_mod(*folded, log_walsh);
-        }
-    }
-    for (err, log_walsh) in err_locs.iter_mut().zip(folded) {
+    for (err, &log_walsh) in err_locs.iter_mut().zip(F::log_walsh(n)) {
         *err = F::mul_mod(*err, log_walsh);
     }
 
@@ -538,8 +531,9 @@ trait Field {
 
     /// `ORDER - 1` elements.
     fn fft_skew() -> &'static [Self::Elem];
-    /// `ORDER` elements.
-    fn log_walsh() -> &'static [Self::Elem];
+    /// The `ORDER` log walsh values folded to `n` (a power of two): value `i` is the sum
+    /// of those at `i + j * n`. Kept per `n`.
+    fn log_walsh(n: usize) -> &'static [Self::Elem];
 
     /// z = x + y (mod MODULUS), can return MODULUS
     fn add_mod(a: Self::Elem, b: Self::Elem) -> Self::Elem;
@@ -609,6 +603,18 @@ fn dit4_by_pairs<F: Field + ?Sized, const FFT: bool>(r: [&mut [u8]; 4], m: [Opti
     }
 }
 
+/// `values` folded to `n`: value `i` is the sum of those at `i + j * n`.
+fn fold<F: Field>(values: &[F::Elem], n: usize) -> Vec<F::Elem> {
+    let mut chunks = values.chunks_exact(n);
+    let mut folded = chunks.next().unwrap().to_vec();
+    for chunk in chunks {
+        for (folded, &value) in folded.iter_mut().zip(chunk) {
+            *folded = F::add_mod(*folded, value);
+        }
+    }
+    folded
+}
+
 /// The multiplier of a butterfly, `None` if it is exp(MODULUS), which means only xor.
 fn butterfly<F: Field>(log_m: F::Elem) -> Option<F::Mul> {
     (log_m != F::MODULUS).then(|| F::prepare(log_m))
@@ -626,8 +632,10 @@ impl Field for Gf8 {
         &lut::FFT_SKEW[..]
     }
 
-    fn log_walsh() -> &'static [u8] {
-        &lut::LOG_WALSH[..]
+    fn log_walsh(n: usize) -> &'static [u8] {
+        static FOLDED: [std::sync::OnceLock<Vec<u8>>; BITS + 1] =
+            [const { std::sync::OnceLock::new() }; BITS + 1];
+        FOLDED[n.trailing_zeros() as usize].get_or_init(|| fold::<Self>(&lut::LOG_WALSH[..], n))
     }
 
     fn add_mod(a: u8, b: u8) -> u8 {
