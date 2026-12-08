@@ -871,27 +871,17 @@ fn fwht<F: Field>(data: &mut [F::Elem], m: usize, mtrunc: usize) {
     let mut dist4: usize = 4;
 
     while dist4 <= m {
-        for offset in (0..mtrunc).step_by(dist4) {
-            for offset in offset..offset + dist {
-                // TODO: maybe in rust not faster
-                // TODO: bound checks
-                // fwht4(data[i:], dist) inlined...
-                // Reading values appear faster than updating pointers.
-                // Casting to uint is not faster.
-                let t0 = data[offset];
-                let t1 = data[offset + dist];
-                let t2 = data[offset + dist * 2];
-                let t3 = data[offset + dist * 3];
-
-                let (t0, t1) = fwht2alt::<F>(t0, t1);
-                let (t2, t3) = fwht2alt::<F>(t2, t3);
-                let (t0, t2) = fwht2alt::<F>(t0, t2);
-                let (t1, t3) = fwht2alt::<F>(t1, t3);
-
-                data[offset] = t0;
-                data[offset + dist] = t1;
-                data[offset + dist * 2] = t2;
-                data[offset + dist * 3] = t3;
+        // groups starting below mtrunc; as slices, so that each layer vectorizes
+        let end = mtrunc.next_multiple_of(dist4);
+        for group in data[..end].chunks_exact_mut(dist4) {
+            let (t0, rest) = group.split_at_mut(dist);
+            let (t1, rest) = rest.split_at_mut(dist);
+            let (t2, t3) = rest.split_at_mut(dist);
+            for (((t0, t1), t2), t3) in t0.iter_mut().zip(t1).zip(t2).zip(t3) {
+                let (a0, a1) = fwht2alt::<F>(*t0, *t1);
+                let (a2, a3) = fwht2alt::<F>(*t2, *t3);
+                (*t0, *t2) = fwht2alt::<F>(a0, a2);
+                (*t1, *t3) = fwht2alt::<F>(a1, a3);
             }
         }
         dist = dist4;
