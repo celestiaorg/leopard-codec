@@ -184,8 +184,12 @@ fn encode_inner<F: Field>(shards: &mut [&mut [u8]], data_shards: usize, shard_si
         // work <- FFT(work, m, 0)
         fft_dit::<F>(&mut work, parity_shards, m, F::fft_skew(), None);
 
-        for (shard, work) in shards[data_shards..].iter_mut().zip(work.iter()) {
-            shard.copy_from_slice(work);
+        let parity = &mut shards[data_shards..];
+        for i in 0..parity.len() {
+            if let Some(ahead) = parity.get(i + PREFETCH_AHEAD) {
+                prefetch(ahead);
+            }
+            parity[i].copy_from_slice(work[i]);
         }
     })
 }
@@ -926,6 +930,9 @@ fn ifft_dit_encoder<F: Field>(
     // found that it only yields a 4% performance improvement, which is not
     // worth the extra complexity.
     for i in 0..mtrunc {
+        if let Some(ahead) = data.get(i + PREFETCH_AHEAD) {
+            prefetch(ahead.as_ref());
+        }
         work[i].copy_from_slice(data[i].as_ref());
     }
     for row in work[mtrunc..m].iter_mut() {
@@ -1152,6 +1159,25 @@ fn fft_dit2<F: Field>(x: &mut [u8], y: &mut [u8], m: &F::Mul) {
     }
 
     F::fft2(x, y, m);
+}
+
+/// How many shards ahead of a copy [`prefetch`] reaches.
+const PREFETCH_AHEAD: usize = 4;
+
+/// Hints the cache lines of `row` into the cache: each shard is its own allocation, so
+/// the hardware prefetcher starts cold on every one.
+fn prefetch(row: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    for line in row.chunks(64) {
+        // SAFETY: a prefetch doesn't access memory; sse is part of x86_64
+        unsafe {
+            core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
+                line.as_ptr().cast(),
+            )
+        };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = row;
 }
 
 fn slices_xor<'a>(output: &mut [&mut [u8]], input: impl Iterator<Item = &'a [u8]>) {
