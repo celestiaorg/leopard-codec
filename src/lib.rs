@@ -420,22 +420,28 @@ fn reconstruct_inner<F: Field>(shards: &mut [&mut Vec<u8>], data_shards: usize, 
     })
 }
 
-/// Calls `f` with a buffer of `len` bytes which isn't zeroed. Up to 1 MiB it is kept
+/// Calls `f` with a buffer of `len` bytes which isn't zeroed, aligned to 64 bytes so that
+/// the vector loads and stores of its rows don't cross cache lines. Up to 1 MiB it is kept
 /// for the next calls on the thread, sparing the allocation and its page faults.
 fn with_work_mem<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
     const MAX_KEPT: usize = 1 << 20;
+    const ALIGN: usize = 64;
     thread_local! {
         static WORK_MEM: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
+    let aligned = |mem: &mut [u8]| {
+        let start = mem.as_ptr().align_offset(ALIGN);
+        f(&mut mem[start..start + len])
+    };
 
     if len > MAX_KEPT {
-        return f(&mut vec![0; len]);
+        return aligned(&mut vec![0; len + ALIGN - 1]);
     }
     WORK_MEM.with_borrow_mut(|work_mem| {
-        if work_mem.len() < len {
-            work_mem.resize(len, 0);
+        if work_mem.len() < len + ALIGN - 1 {
+            work_mem.resize(len + ALIGN - 1, 0);
         }
-        f(&mut work_mem[..len])
+        aligned(work_mem)
     })
 }
 
