@@ -6,24 +6,21 @@
 //! which [`reed_solomon_simd::encode`] picks when there is more parity than data,
 //! does not, so it must not be used.
 //!
-//! Reconstruction is done here with its transforms, see [`Gf16::reconstruct`].
+//! Encoding (the high rate encoder's steps) and reconstruction are done here with its
+//! transforms, on this crate's work buffer, see [`Gf16::encode`] and [`Gf16::reconstruct`].
 
 use std::sync::OnceLock;
 
 use reed_solomon_simd::engine::tables::get_log_walsh;
+use reed_solomon_simd::engine::utils::xor_within;
 use reed_solomon_simd::engine::{DefaultEngine, Engine, ShardsRefMut};
-use reed_solomon_simd::rate::{HighRateEncoder, RateEncoder};
 
-use crate::Field;
+use crate::{aligned, put_work_mem, take_work_mem, Field};
 
 /// Finite field order: Number of elements in the field
 pub(crate) const ORDER: usize = 1 << 16;
 /// Modulus for the operations on logarithms
 const MODULUS: u16 = u16::MAX;
-
-/// The amounts and sizes of shards are validated before reaching
-/// `reed_solomon_simd`, see `rate_high_supports_the_same_amounts`.
-const VALIDATED: &str = "amounts and sizes of shards were validated";
 
 /// 16-bit field. Each 64 bytes of a shard hold 32 elements, with the low bytes
 /// of the elements in the first half and the high bytes in the second half.
@@ -33,14 +30,46 @@ pub struct Gf16;
 impl Field for Gf16 {
     const ORDER: usize = ORDER;
 
+    /// The steps of `reed_solomon_simd`'s high rate encoder (`HighRateEncoder::encode`), on
+    /// this crate's work buffer: aligned to 64 bytes and kept per thread. The encoder's own
+    /// is a `Vec<[u8; 64]>`, allocated per encoder, and where in a cache line its rows start
+    /// depends on the allocator.
     fn encode(shards: &mut [&mut [u8]], data_shards: usize, shard_size: usize) {
         let (data, parity) = shards.split_at_mut(data_shards);
-        let mut encoder = encoder(data.iter().map(|shard| &**shard), parity.len(), shard_size);
-        let result = encoder.encode().expect(VALIDATED);
+        let parity_shards = parity.len();
+        let engine = DefaultEngine::new();
 
-        for (shard, recovery) in parity.iter_mut().zip(result.recovery_iter()) {
-            shard.copy_from_slice(recovery);
+        // the transform size, and the work rows: the data padded to a multiple of it
+        let m = parity_shards.next_power_of_two();
+        let rows = data_shards.next_multiple_of(m);
+        let mut work_mem = take_work_mem(rows * shard_size);
+        let (work_buf, _) = aligned(&mut work_mem, rows * shard_size).as_chunks_mut::<64>();
+        let mut work = ShardsRefMut::new(rows, shard_size / 64, work_buf);
+        for (i, shard) in data.iter().enumerate() {
+            work[i].as_flattened_mut().copy_from_slice(shard);
         }
+
+        // first m data shards
+        let first_count = data_shards.min(m);
+        work.zero(first_count..m);
+        engine.ifft(&mut work, 0, m, first_count, m);
+
+        // xor the transforms of the next sets of m, the last one zero padded
+        let mut start = m;
+        while start < data_shards {
+            let count = (data_shards - start).min(m);
+            work.zero(start + count..start + m);
+            engine.ifft(&mut work, start, m, count, start + m);
+            xor_within(&mut work, 0, start, m);
+            start += m;
+        }
+
+        engine.fft(&mut work, 0, m, parity_shards, 0);
+
+        for (i, shard) in parity.iter_mut().enumerate() {
+            shard.copy_from_slice(work[i].as_flattened());
+        }
+        put_work_mem(work_mem);
     }
 
     fn reconstruct(shards: &mut [&mut Vec<u8>], data_shards: usize, shard_size: usize) {
@@ -70,15 +99,22 @@ impl Field for Gf16 {
         err_locs[parity_shards..m].fill(1);
         eval_error_locator(&mut err_locs);
 
-        let mut work_mem = vec![[0u8; 64]; n * chunks];
-        let mut work = ShardsRefMut::new(n, chunks, &mut work_mem);
+        // the work buffer is reused and not zeroed: the erased and the padding rows are
+        // zeroed here
+        let mut work_mem = take_work_mem(n * shard_size);
+        let (work_buf, _) = aligned(&mut work_mem, n * shard_size).as_chunks_mut::<64>();
+        let mut work = ShardsRefMut::new(n, chunks, work_buf);
         for (i, shard) in shards.iter().enumerate() {
-            if !shard.is_empty() {
-                let pos = position(i);
+            let pos = position(i);
+            if shard.is_empty() {
+                work[pos].fill([0; 64]);
+            } else {
                 work[pos].as_flattened_mut().copy_from_slice(shard);
                 engine.mul(&mut work[pos], err_locs[pos]);
             }
         }
+        work.zero(parity_shards..m);
+        work.zero(data_end..n);
 
         engine.ifft(&mut work, 0, n, data_end, 0);
         formal_derivative(&mut work, n);
@@ -91,6 +127,7 @@ impl Field for Gf16 {
                 shard.extend_from_slice(work[pos].as_flattened());
             }
         }
+        put_work_mem(work_mem);
     }
 }
 
@@ -168,27 +205,6 @@ fn formal_derivative(work: &mut ShardsRefMut, n: usize) {
     }
 }
 
-/// A high rate encoder with the data shards added.
-fn encoder<'a>(
-    data: impl ExactSizeIterator<Item = &'a [u8]>,
-    parity_shards: usize,
-    shard_size: usize,
-) -> HighRateEncoder<DefaultEngine> {
-    let mut encoder = HighRateEncoder::new(
-        data.len(),
-        parity_shards,
-        shard_size,
-        DefaultEngine::new(),
-        None,
-    )
-    .expect(VALIDATED);
-
-    for shard in data {
-        encoder.add_original_shard(shard).expect(VALIDATED);
-    }
-    encoder
-}
-
 #[cfg(test)]
 mod tests {
     use reed_solomon_simd::rate::{HighRate, Rate};
@@ -238,8 +254,8 @@ mod tests {
         }
     }
 
-    /// `check_params` accepts exactly the amounts the high rate codec supports,
-    /// so the calls to it can't fail.
+    /// `check_params` accepts exactly the amounts the high rate codec supports, whose
+    /// encoder `Gf16::encode` follows.
     #[test]
     fn rate_high_supports_the_same_amounts() {
         let supports = HighRate::<DefaultEngine>::supports;
