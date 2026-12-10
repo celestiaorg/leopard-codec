@@ -3,8 +3,8 @@
 > [!IMPORTANT]
 > **This repository has moved to [celestiaorg/lumina](https://github.com/celestiaorg/lumina) and is archived.**
 >
-> - New location: https://github.com/celestiaorg/lumina/tree/main/leopard-codec
-> - Open issues and pull requests in https://github.com/celestiaorg/lumina, not here.
+> - New location: <https://github.com/celestiaorg/lumina/tree/main/leopard-codec>
+> - Open issues and pull requests in <https://github.com/celestiaorg/lumina>, not here.
 > - The crate is still published as [`leopard-codec`](https://crates.io/crates/leopard-codec) on crates.io; no dependency changes are needed.
 > - The full git history was kept in the move ([celestiaorg/lumina#1204](https://github.com/celestiaorg/lumina/pull/1204)).
 >
