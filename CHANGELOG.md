@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/celestiaorg/leopard-codec/compare/leopard-codec-v0.3.0...leopard-codec-v0.4.0) - 2026-12-10
+
+### Fixed
+
+- fix fuzz job ([#42](https://github.com/celestiaorg/leopard-codec/pull/42))
+- [**breaking**] allow more parity than data shards, add forced 16-bit API and tests ([#22](https://github.com/celestiaorg/leopard-codec/pull/22))
+
+### Other
+
+- use a static license badge in README ([#43](https://github.com/celestiaorg/leopard-codec/pull/43))
+- add coverage job uploading to codecov and README badges ([#28](https://github.com/celestiaorg/leopard-codec/pull/28))
+- differential testing of encode and reconstruct against Go ([#21](https://github.com/celestiaorg/leopard-codec/pull/21))
+
 ## [0.3.0](https://github.com/celestiaorg/leopard-codec/compare/leopard-codec-v0.2.0...leopard-codec-v0.3.0) - 2026-12-03
 
 ### Added
