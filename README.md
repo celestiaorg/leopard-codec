@@ -1,5 +1,15 @@
 # Leopard codec
 
+> [!IMPORTANT]
+> **This repository has moved to [celestiaorg/lumina](https://github.com/celestiaorg/lumina) and is archived.**
+>
+> - New location: <https://github.com/celestiaorg/lumina/tree/main/leopard-codec>
+> - Open issues and pull requests in <https://github.com/celestiaorg/lumina>, not here.
+> - The crate is still published as [`leopard-codec`](https://crates.io/crates/leopard-codec) on crates.io; no dependency changes are needed.
+> - The full git history was kept in the move ([celestiaorg/lumina#1204](https://github.com/celestiaorg/lumina/pull/1204)).
+>
+> The rest of this README describes the last version developed in this repository and is no longer updated.
+
 [![CI](https://github.com/celestiaorg/leopard-codec/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/celestiaorg/leopard-codec/actions/workflows/ci.yml?query=branch%3Amain)
 [![Crates.io](https://img.shields.io/crates/v/leopard-codec.svg)](https://crates.io/crates/leopard-codec)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
